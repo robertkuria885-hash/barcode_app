@@ -1121,6 +1121,17 @@ def api_paystack_webhook():
 
     return jsonify({'status': 'ok'}), 200
 
+# --- HEALTH & UPTIME KEEP-ALIVE ENDPOINTS ---
+@app.route('/ping')
+@limiter.exempt
+def ping():
+    return "I'm awake bro", 200
+
+@app.route('/health')
+@limiter.exempt
+def health():
+    return "OK", 200
+
 if __name__ == '__main__':
     if os.getenv('FLASK_ENV') == 'production':
         raise RuntimeError("Production environment detected: Do not run via app.run(). Use a WSGI server like Gunicorn instead (e.g., gunicorn -w 4 -b 0.0.0.0:5000 app:app).")
