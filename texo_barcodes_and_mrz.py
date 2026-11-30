@@ -64,7 +64,7 @@ limiter = Limiter(
     default_limits=["200 per day", "50 per hour"]
 )
 
-Talisman(app, content_security_policy={
+talisman = Talisman(app, content_security_policy={
     'default-src': ["'self'", "https://cdn.jsdelivr.net"],
     'script-src': ["'self'", "https://cdn.jsdelivr.net", "https://js.paystack.co", "'unsafe-inline'"],
     'style-src': ["'self'", "https://cdn.jsdelivr.net", "'unsafe-inline'"],
@@ -1121,15 +1121,11 @@ def api_paystack_webhook():
 
     return jsonify({'status': 'ok'}), 200
 
-# --- HEALTH & UPTIME KEEP-ALIVE ENDPOINTS ---
-@app.route('/ping')
+# --- CRON-JOB KEEP-ALIVE ENDPOINT ---
+@app.route('/ping', methods=['GET', 'HEAD'])
 @limiter.exempt
+@talisman(force_https=False)
 def ping():
-    return "I'm awake bro", 200
-
-@app.route('/health')
-@limiter.exempt
-def health():
     return "OK", 200
 
 if __name__ == '__main__':
