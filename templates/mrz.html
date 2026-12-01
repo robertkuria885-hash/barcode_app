@@ -13,8 +13,23 @@
 
 <div class="row g-4">
   <div class="col-12 col-lg-7">
-    <form id="mrz-form" class="border border-secondary rounded p-3 p-md-4 bg-black bg-opacity-25">
+    <form id="mrz-form" enctype="multipart/form-data" class="border border-secondary rounded p-3 p-md-4 bg-black bg-opacity-25">
       <div class="row g-3">
+        <!-- Template & Photo Upload Section -->
+        <div class="col-12 col-md-6">
+          <label for="template-choice" class="form-label">Render Template Layout</label>
+          <select id="template-choice" name="template_choice" class="form-select bg-dark text-light border-secondary">
+            <option value="NONE">MRZ Text Only (No Image)</option>
+            <option value="GBR">United Kingdom Layout (GBR)</option>
+            <option value="USA">United States Layout (USA)</option>
+          </select>
+        </div>
+
+        <div class="col-12 col-md-6">
+          <label for="photo-upload" class="form-label">Upload Portrait Photo</label>
+          <input id="photo-upload" name="photo" type="file" accept="image/png, image/jpeg, image/webp" class="form-control bg-dark text-light border-secondary">
+        </div>
+
         <div class="col-12 col-md-6">
           <label for="document-type" class="form-label">Document type</label>
           <select id="document-type" name="document_type" class="form-select bg-dark text-light border-secondary">
@@ -466,6 +481,21 @@
           <label for="expiry-date" class="form-label">Expiry date</label>
           <input id="expiry-date" name="expiry" class="form-control bg-dark text-light border-secondary" type="date" required>
         </div>
+
+        <!-- Additional Visual Layout Fields (Shown when GBR or USA layout is active) -->
+        <div class="col-12 col-md-4 template-extra-field" style="display: none;">
+          <label for="place-of-birth" class="form-label">Place of birth</label>
+          <input id="place-of-birth" name="place_of_birth" class="form-control bg-dark text-light border-secondary" placeholder="e.g. LONDON">
+        </div>
+        <div class="col-12 col-md-4 template-extra-field" style="display: none;">
+          <label for="issue-date" class="form-label">Date of issue</label>
+          <input id="issue-date" name="issue_date" class="form-control bg-dark text-light border-secondary" type="date">
+        </div>
+        <div class="col-12 col-md-4 template-extra-field" style="display: none;">
+          <label for="authority" class="form-label">Authority</label>
+          <input id="authority" name="authority" class="form-control bg-dark text-light border-secondary" placeholder="e.g. HMPO">
+        </div>
+
         <div class="col-12">
           <label for="personal-number" class="form-label">Optional personal number</label>
           <input id="personal-number" name="personal_no" class="form-control bg-dark text-light border-secondary" maxlength="15" placeholder="Optional">
@@ -480,10 +510,17 @@
     <section class="border border-secondary rounded p-3 p-md-4 h-100" aria-labelledby="mrz-output-title">
       <h2 id="mrz-output-title" class="h5">MRZ output</h2>
       <pre id="mrz-output" class="border border-secondary rounded bg-dark text-success p-3 mb-3 overflow-auto" style="min-height: 5.5rem; font-family: monospace;" aria-live="polite">MRZ lines will appear here.</pre>
-      <div class="d-flex flex-wrap gap-2">
+      <div class="d-flex flex-wrap gap-2 mb-3">
         <button id="copy-mrz" class="btn btn-outline-light" type="button" disabled>Copy</button>
-        <button id="save-mrz" class="btn btn-outline-light" type="button" disabled>Save</button>
+        <button id="save-mrz" class="btn btn-outline-light" type="button" disabled>Save TXT</button>
+        <a id="download-mrz-img" class="btn btn-warning fw-semibold" href="#" download="mrz-layout.png" style="display: none;">Download PNG</a>
       </div>
+
+      <!-- Rendered Layout Preview -->
+      <div id="mrz-image-container" class="border border-secondary rounded bg-dark p-2 text-center" style="display: none;">
+        <img id="mrz-rendered-img" src="" alt="Rendered Layout Preview" class="img-fluid rounded">
+      </div>
+
       <div id="mrz-error" class="alert alert-danger mt-3 mb-0" role="alert" hidden></div>
     </section>
   </div>
@@ -496,9 +533,37 @@
   const error = document.getElementById('mrz-error');
   const copyButton = document.getElementById('copy-mrz');
   const saveButton = document.getElementById('save-mrz');
+  const downloadImgBtn = document.getElementById('download-mrz-img');
+  const imgContainer = document.getElementById('mrz-image-container');
+  const renderedImg = document.getElementById('mrz-rendered-img');
   const docTypeSelect = document.getElementById('document-type');
   const idFormatContainer = document.getElementById('id-format-container');
   const idFormatSelect = document.getElementById('id-format');
+  const templateChoiceSelect = document.getElementById('template-choice');
+  const issuingCountrySelect = document.getElementById('issuing-country');
+  const extraFields = document.querySelectorAll('.template-extra-field');
+
+  // Toggle visual layout fields when GBR or USA template is selected
+  function toggleTemplateFields() {
+    const val = templateChoiceSelect.value;
+    const showExtra = (val === 'GBR' || val === 'USA');
+    extraFields.forEach(el => {
+      el.style.display = showExtra ? 'block' : 'none';
+    });
+    if (val === 'GBR' || val === 'USA') {
+      issuingCountrySelect.value = val;
+    }
+  }
+
+  templateChoiceSelect.addEventListener('change', toggleTemplateFields);
+
+  // Sync template dropdown automatically if user picks GBR or USA in Issuing Country
+  issuingCountrySelect.addEventListener('change', () => {
+    if (issuingCountrySelect.value === 'GBR' || issuingCountrySelect.value === 'USA') {
+      templateChoiceSelect.value = issuingCountrySelect.value;
+      toggleTemplateFields();
+    }
+  });
 
   // Toggle ID format dropdown dynamically and manage disabled state based on Document Type selection
   docTypeSelect.addEventListener('change', () => {
@@ -543,6 +608,12 @@
     error.hidden = true;
 
     const formData = new FormData(form);
+    // Combine middle name into given names if provided
+    const middleName = (formData.get('middle_name') || '').trim();
+    const givenNames = (formData.get('given_names') || '').trim();
+    if (middleName && givenNames) {
+      formData.set('given_names', `${givenNames} ${middleName}`);
+    }
 
     fetch('/api/generate-mrz', {
       method: 'POST',
@@ -554,6 +625,18 @@
         output.textContent = data.message;
         copyButton.disabled = false;
         saveButton.disabled = false;
+
+        if (data.image_base64) {
+          const dataUrl = `data:image/png;base64,${data.image_base64}`;
+          renderedImg.src = dataUrl;
+          imgContainer.style.display = 'block';
+          downloadImgBtn.href = dataUrl;
+          downloadImgBtn.download = `mrz-${templateChoiceSelect.value.toLowerCase()}.png`;
+          downloadImgBtn.style.display = 'inline-block';
+        } else {
+          imgContainer.style.display = 'none';
+          downloadImgBtn.style.display = 'none';
+        }
 
         if (data.remaining_credits !== undefined) {
           const creditBadge = document.getElementById('navCreditBadge');
