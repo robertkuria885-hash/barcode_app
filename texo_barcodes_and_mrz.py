@@ -117,55 +117,56 @@ CANADA_PROVINCE_IINS = {
     'Nunavut': '604433', 'Yukon': '604429'
 }
 
-# --- PASSPORT TEMPLATE LAYOUT COORDINATES (Normalized 0.0 to 1.0 ratios) ---
+# --- EXACT MEASURED PASSPORT TEMPLATE COORDINATES (Normalized 0.0 to 1.0 ratios) ---
 PASSPORT_LAYOUTS = {
     'GBR': {
         'bg_file': 'uk_passport_bg.png',
-        'photo': (0.088, 0.585, 0.255, 0.228),
-        'ghost_photo': (0.605, 0.125, 0.265, 0.225, 85),
-        'text_color': (35, 35, 38),
-        'font_size_ratio': 0.0185,
-        'mrz_font_ratio': 0.0235,
+        'photo': (0.155, 0.598, 0.214, 0.194),
+        'ghost_photo': None,
+        'text_color': (20, 22, 26),
+        'text_stroke': 0.35,
+        'font_size_ratio': 0.0155,
+        'mrz_font_ratio': 0.0205,
+        'mrz_right_bound': 0.885,
+        'row_right_bound': 0.885,
         'fields': {
-            'doc_type':        (0.362, 0.562),
-            'issuing_country': (0.520, 0.562),
-            'doc_number':      (0.640, 0.562),
-            'surname':         (0.362, 0.602),
-            'given_names':     (0.362, 0.638),
-            'nationality':     (0.362, 0.673),
-            'dob':             (0.362, 0.707),
-            'sex':             (0.362, 0.742),
-            'place_of_birth':  (0.465, 0.742),
-            'issue_date':      (0.362, 0.777),
-            'authority':       (0.630, 0.777),
-            'expiry':          (0.362, 0.812),
+            # 'doc_type', 'issuing_country', and 'nationality' are already pre-printed on uk_passport_bg.png
+            'doc_number':      (0.608, 0.565),
+            'surname':         (0.382, 0.596),
+            'given_names':     (0.382, 0.629),
+            'dob':             (0.382, 0.692),
+            'sex':             (0.382, 0.722),
+            'place_of_birth':  (0.458, 0.722),
+            'issue_date':      (0.382, 0.752),
+            'authority':       (0.608, 0.752),
+            'expiry':          (0.382, 0.783),
         },
-        'mrz_line1': (0.072, 0.885),
-        'mrz_line2': (0.072, 0.915),
+        'mrz_line1': (0.125, 0.848),
+        'mrz_line2': (0.125, 0.876),
     },
     'USA': {
         'bg_file': 'us_passport_bg.png',
-        'photo': (0.068, 0.635, 0.255, 0.212),
+        'photo': (0.091, 0.596, 0.224, 0.208),
         'ghost_photo': None,
-        'text_color': (35, 38, 45),
-        'font_size_ratio': 0.0175,
-        'mrz_font_ratio': 0.0225,
+        'text_color': (22, 24, 30),
+        'text_stroke': 0.35,
+        'font_size_ratio': 0.0150,
+        'mrz_font_ratio': 0.0200,
+        'mrz_right_bound': 0.865,
+        'row_right_bound': 0.865,
         'fields': {
-            'doc_type':        (0.398, 0.585),
-            'issuing_country': (0.542, 0.585),
-            'doc_number':      (0.748, 0.585),
-            'surname':         (0.348, 0.622),
-            'given_names':     (0.348, 0.656),
-            'nationality':     (0.348, 0.692),
-            'dob':             (0.348, 0.727),
-            'place_of_birth':  (0.348, 0.761),
-            'sex':             (0.785, 0.761),
-            'issue_date':      (0.348, 0.796),
-            'authority':       (0.745, 0.796),
-            'expiry':          (0.348, 0.831),
+            # 'doc_type', 'issuing_country', 'nationality', and 'authority' are pre-printed on us_passport_bg.png
+            'doc_number':      (0.628, 0.558),
+            'surname':         (0.335, 0.593),
+            'given_names':     (0.335, 0.628),
+            'dob':             (0.335, 0.691),
+            'place_of_birth':  (0.335, 0.721),
+            'sex':             (0.702, 0.721),
+            'issue_date':      (0.335, 0.752),
+            'expiry':          (0.335, 0.784),
         },
-        'mrz_line1': (0.038, 0.912),
-        'mrz_line2': (0.038, 0.955),
+        'mrz_line1': (0.072, 0.858),
+        'mrz_line2': (0.072, 0.888),
     }
 }
 
@@ -887,7 +888,8 @@ def render_passport_document(template_code, photo_file, field_values, line1, lin
 
     sans_path = os.path.join(basedir, 'static', 'fonts', 'sans.ttf')
     ocrb_path = os.path.join(basedir, 'static', 'fonts', 'OCRB.ttf')
-    base_field_font_size = max(10, int(H * layout['font_size_ratio']))
+    base_field_font_size = max(11, int(H * layout['font_size_ratio']))
+    stroke_w = layout.get('text_stroke', 0)
 
     def load_font(font_path, size):
         try:
@@ -897,9 +899,10 @@ def render_passport_document(template_code, photo_file, field_values, line1, lin
             pass
         return ImageFont.load_default()
 
-    # Fit MRZ font strictly inside horizontal margins so 44 characters never overflow
+    # Fit MRZ font strictly inside exact left and right passport edges so 44 chars never overflow
     mrz_left_x = int(W * layout['mrz_line1'][0])
-    mrz_max_width = max(50, int(W * (1.0 - layout['mrz_line1'][0])) - mrz_left_x)
+    mrz_right_x = int(W * layout.get('mrz_right_bound', 0.88))
+    mrz_max_width = max(50, mrz_right_x - mrz_left_x)
     mrz_font_size = max(10, int(H * layout['mrz_font_ratio']))
     mrz_font = load_font(ocrb_path, mrz_font_size)
 
@@ -911,9 +914,9 @@ def render_passport_document(template_code, photo_file, field_values, line1, lin
         mrz_font_size -= 1
         mrz_font = load_font(ocrb_path, mrz_font_size)
 
-    # Calculate max allowed width for each text field to prevent horizontal overlap/overflow
+    # Calculate max allowed width for each text field to prevent overlap or right-edge overflow
     fields_coords = layout['fields']
-    right_margin_x = int(W * 0.955)
+    right_margin_x = int(W * layout.get('row_right_bound', 0.88))
 
     for key, (fx, fy) in fields_coords.items():
         val = field_values.get(key, '')
@@ -927,7 +930,7 @@ def render_passport_document(template_code, photo_file, field_values, line1, lin
         next_x = right_margin_x
         for other_key, (ofx, ofy) in fields_coords.items():
             if other_key != key and abs(ofy - fy) < 0.02 and ofx > fx:
-                candidate_x = int(W * ofx) - int(W * 0.015)
+                candidate_x = int(W * ofx) - int(W * 0.012)
                 if candidate_x < next_x:
                     next_x = candidate_x
 
@@ -942,15 +945,22 @@ def render_passport_document(template_code, photo_file, field_values, line1, lin
             cur_font_size -= 1
             cur_font = load_font(sans_path, cur_font_size)
 
-        draw.text((start_x, start_y), val, fill=layout['text_color'], font=cur_font)
+        draw.text(
+            (start_x, start_y),
+            val,
+            fill=layout['text_color'],
+            font=cur_font,
+            stroke_width=stroke_w,
+            stroke_fill=layout['text_color']
+        )
 
     mx1, my1 = layout['mrz_line1']
     mx2, my2 = layout['mrz_line2']
-    draw.text((int(W * mx1), int(H * my1)), line1, fill=(25, 25, 25), font=mrz_font)
-    draw.text((int(W * mx2), int(H * my2)), line2, fill=(25, 25, 25), font=mrz_font)
+    draw.text((int(W * mx1), int(H * my1)), line1, fill=(18, 20, 24), font=mrz_font, stroke_width=0.25, stroke_fill=(18, 20, 24))
+    draw.text((int(W * mx2), int(H * my2)), line2, fill=(18, 20, 24), font=mrz_font, stroke_width=0.25, stroke_fill=(18, 20, 24))
 
     out_buf = io.BytesIO()
-    base_img.convert("RGB").save(out_buf, format="PNG", quality=95)
+    base_img.convert("RGB").save(out_buf, format="PNG", quality=98)
     return base64.b64encode(out_buf.getvalue()).decode('utf-8')
 
 @app.route('/api/generate-mrz', methods=['POST'])
