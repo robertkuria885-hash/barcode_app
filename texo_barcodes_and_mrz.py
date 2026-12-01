@@ -870,14 +870,14 @@ def render_passport_document(template_code, photo_file, field_values, line1, lin
     if photo_file and photo_file.filename:
         user_photo = Image.open(photo_file.stream).convert("RGBA")
         px, py, pw, ph = layout['photo']
-        box_w, box_h = int(W * pw), int(H * ph)
-        fitted_photo = ImageOps.fit(user_photo, (box_w, box_h), method=Image.Resampling.LANCZOS)
+        box_w, box_h = max(1, int(W * pw)), max(1, int(H * ph))
+        fitted_photo = ImageOps.fit(user_photo, (box_w, box_h), method=Image.Resampling.LANCZOS, centering=(0.5, 0.35))
         base_img.paste(fitted_photo, (int(W * px), int(H * py)), fitted_photo)
 
         if layout.get('ghost_photo'):
             gx, gy, gw, gh, alpha_val = layout['ghost_photo']
-            g_w, g_h = int(W * gw), int(H * gh)
-            ghost = ImageOps.fit(user_photo, (g_w, g_h), method=Image.Resampling.LANCZOS).convert("L").convert("RGBA")
+            g_w, g_h = max(1, int(W * gw)), max(1, int(H * gh))
+            ghost = ImageOps.fit(user_photo, (g_w, g_h), method=Image.Resampling.LANCZOS, centering=(0.5, 0.35)).convert("L").convert("RGBA")
             r, g, b, _ = ghost.split()
             alpha_layer = Image.new("L", (g_w, g_h), alpha_val)
             ghost = Image.merge("RGBA", (r, g, b, alpha_layer))
@@ -887,23 +887,62 @@ def render_passport_document(template_code, photo_file, field_values, line1, lin
 
     sans_path = os.path.join(basedir, 'static', 'fonts', 'sans.ttf')
     ocrb_path = os.path.join(basedir, 'static', 'fonts', 'OCRB.ttf')
-    field_font_size = max(14, int(H * layout['font_size_ratio']))
-    mrz_font_size = max(16, int(H * layout['mrz_font_ratio']))
+    base_field_font_size = max(10, int(H * layout['font_size_ratio']))
 
-    try:
-        field_font = ImageFont.truetype(sans_path, field_font_size) if os.path.exists(sans_path) else ImageFont.load_default()
-    except Exception:
-        field_font = ImageFont.load_default()
+    def load_font(font_path, size):
+        try:
+            if os.path.exists(font_path):
+                return ImageFont.truetype(font_path, size)
+        except Exception:
+            pass
+        return ImageFont.load_default()
 
-    try:
-        mrz_font = ImageFont.truetype(ocrb_path, mrz_font_size) if os.path.exists(ocrb_path) else field_font
-    except Exception:
-        mrz_font = field_font
+    # Fit MRZ font strictly inside horizontal margins so 44 characters never overflow
+    mrz_left_x = int(W * layout['mrz_line1'][0])
+    mrz_max_width = max(50, int(W * (1.0 - layout['mrz_line1'][0])) - mrz_left_x)
+    mrz_font_size = max(10, int(H * layout['mrz_font_ratio']))
+    mrz_font = load_font(ocrb_path, mrz_font_size)
 
-    for key, (fx, fy) in layout['fields'].items():
+    while mrz_font_size > 8:
+        w1 = draw.textlength(line1, font=mrz_font) if hasattr(draw, 'textlength') else mrz_font.getbbox(line1)[2]
+        w2 = draw.textlength(line2, font=mrz_font) if hasattr(draw, 'textlength') else mrz_font.getbbox(line2)[2]
+        if max(w1, w2) <= mrz_max_width:
+            break
+        mrz_font_size -= 1
+        mrz_font = load_font(ocrb_path, mrz_font_size)
+
+    # Calculate max allowed width for each text field to prevent horizontal overlap/overflow
+    fields_coords = layout['fields']
+    right_margin_x = int(W * 0.955)
+
+    for key, (fx, fy) in fields_coords.items():
         val = field_values.get(key, '')
-        if val:
-            draw.text((int(W * fx), int(H * fy)), val, fill=layout['text_color'], font=field_font)
+        if not val:
+            continue
+
+        start_x = int(W * fx)
+        start_y = int(H * fy)
+
+        # Find nearest neighboring field on the same horizontal row (within 2% of image height)
+        next_x = right_margin_x
+        for other_key, (ofx, ofy) in fields_coords.items():
+            if other_key != key and abs(ofy - fy) < 0.02 and ofx > fx:
+                candidate_x = int(W * ofx) - int(W * 0.015)
+                if candidate_x < next_x:
+                    next_x = candidate_x
+
+        max_field_width = max(20, next_x - start_x)
+        cur_font_size = base_field_font_size
+        cur_font = load_font(sans_path, cur_font_size)
+
+        while cur_font_size > 8:
+            text_w = draw.textlength(val, font=cur_font) if hasattr(draw, 'textlength') else cur_font.getbbox(val)[2]
+            if text_w <= max_field_width:
+                break
+            cur_font_size -= 1
+            cur_font = load_font(sans_path, cur_font_size)
+
+        draw.text((start_x, start_y), val, fill=layout['text_color'], font=cur_font)
 
     mx1, my1 = layout['mrz_line1']
     mx2, my2 = layout['mrz_line2']
