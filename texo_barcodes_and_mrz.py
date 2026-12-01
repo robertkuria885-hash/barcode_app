@@ -20,6 +20,7 @@ from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from flask_talisman import Talisman
 import qrcode
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 # Load environment variables
 load_dotenv()
@@ -116,6 +117,58 @@ CANADA_PROVINCE_IINS = {
     'Nunavut': '604433', 'Yukon': '604429'
 }
 
+# --- PASSPORT TEMPLATE LAYOUT COORDINATES (Normalized 0.0 to 1.0 ratios) ---
+PASSPORT_LAYOUTS = {
+    'GBR': {
+        'bg_file': 'uk_passport_bg.png',
+        'photo': (0.088, 0.585, 0.255, 0.228),
+        'ghost_photo': (0.605, 0.125, 0.265, 0.225, 85),
+        'text_color': (35, 35, 38),
+        'font_size_ratio': 0.0185,
+        'mrz_font_ratio': 0.0235,
+        'fields': {
+            'doc_type':        (0.362, 0.562),
+            'issuing_country': (0.520, 0.562),
+            'doc_number':      (0.640, 0.562),
+            'surname':         (0.362, 0.602),
+            'given_names':     (0.362, 0.638),
+            'nationality':     (0.362, 0.673),
+            'dob':             (0.362, 0.707),
+            'sex':             (0.362, 0.742),
+            'place_of_birth':  (0.465, 0.742),
+            'issue_date':      (0.362, 0.777),
+            'authority':       (0.630, 0.777),
+            'expiry':          (0.362, 0.812),
+        },
+        'mrz_line1': (0.072, 0.885),
+        'mrz_line2': (0.072, 0.915),
+    },
+    'USA': {
+        'bg_file': 'us_passport_bg.png',
+        'photo': (0.068, 0.635, 0.255, 0.212),
+        'ghost_photo': None,
+        'text_color': (35, 38, 45),
+        'font_size_ratio': 0.0175,
+        'mrz_font_ratio': 0.0225,
+        'fields': {
+            'doc_type':        (0.398, 0.585),
+            'issuing_country': (0.542, 0.585),
+            'doc_number':      (0.748, 0.585),
+            'surname':         (0.348, 0.622),
+            'given_names':     (0.348, 0.656),
+            'nationality':     (0.348, 0.692),
+            'dob':             (0.348, 0.727),
+            'place_of_birth':  (0.348, 0.761),
+            'sex':             (0.785, 0.761),
+            'issue_date':      (0.348, 0.796),
+            'authority':       (0.745, 0.796),
+            'expiry':          (0.348, 0.831),
+        },
+        'mrz_line1': (0.038, 0.912),
+        'mrz_line2': (0.038, 0.955),
+    }
+}
+
 # --- DATABASE MODELS ---
 class User(UserMixin, db.Model):
     id = db.Column(db.Integer, primary_key=True)
@@ -178,7 +231,7 @@ def load_user(user_id):
 def sanitize_input(val):
     if not val:
         return ""
-    return re.sub(r'[^a-zA-Z0-9\s\-\<\./]', '', str(val))
+    return re.sub(r'[^a-zA-Z0-9\s\-\<\./,]', '', str(val))
 
 def sanitize_username(val):
     if not val:
@@ -787,6 +840,80 @@ def calculate_check_digit(data_str):
         total_sum += val * weight
     return str(total_sum % 10)
 
+def format_visual_passport_date(date_str, style='GBR'):
+    if not date_str:
+        return ""
+    try:
+        dt = datetime.strptime(date_str, "%Y-%m-%d")
+        en_months = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
+        fr_months = ["JAN", "FEV", "MAR", "AVR", "MAI", "JUIN", "JUIL", "AOUT", "SEP", "OCT", "NOV", "DEC"]
+        m_idx = dt.month - 1
+        if style == 'GBR':
+            return f"{dt.day:02d} {en_months[m_idx]}/{fr_months[m_idx]} {dt.strftime('%y')}"
+        else:
+            return f"{dt.day:02d} {en_months[m_idx].title()} {dt.year}"
+    except Exception:
+        return date_str
+
+def render_passport_document(template_code, photo_file, field_values, line1, line2):
+    layout = PASSPORT_LAYOUTS.get(template_code)
+    if not layout:
+        return None
+
+    bg_path = os.path.join(basedir, 'static', 'templates', layout['bg_file'])
+    if not os.path.exists(bg_path):
+        raise FileNotFoundError(f"Template background missing: static/templates/{layout['bg_file']}")
+
+    base_img = Image.open(bg_path).convert("RGBA")
+    W, H = base_img.size
+
+    if photo_file and photo_file.filename:
+        user_photo = Image.open(photo_file.stream).convert("RGBA")
+        px, py, pw, ph = layout['photo']
+        box_w, box_h = int(W * pw), int(H * ph)
+        fitted_photo = ImageOps.fit(user_photo, (box_w, box_h), method=Image.Resampling.LANCZOS)
+        base_img.paste(fitted_photo, (int(W * px), int(H * py)), fitted_photo)
+
+        if layout.get('ghost_photo'):
+            gx, gy, gw, gh, alpha_val = layout['ghost_photo']
+            g_w, g_h = int(W * gw), int(H * gh)
+            ghost = ImageOps.fit(user_photo, (g_w, g_h), method=Image.Resampling.LANCZOS).convert("L").convert("RGBA")
+            r, g, b, _ = ghost.split()
+            alpha_layer = Image.new("L", (g_w, g_h), alpha_val)
+            ghost = Image.merge("RGBA", (r, g, b, alpha_layer))
+            base_img.paste(ghost, (int(W * gx), int(H * gy)), ghost)
+
+    draw = ImageDraw.Draw(base_img)
+
+    sans_path = os.path.join(basedir, 'static', 'fonts', 'sans.ttf')
+    ocrb_path = os.path.join(basedir, 'static', 'fonts', 'OCRB.ttf')
+    field_font_size = max(14, int(H * layout['font_size_ratio']))
+    mrz_font_size = max(16, int(H * layout['mrz_font_ratio']))
+
+    try:
+        field_font = ImageFont.truetype(sans_path, field_font_size) if os.path.exists(sans_path) else ImageFont.load_default()
+    except Exception:
+        field_font = ImageFont.load_default()
+
+    try:
+        mrz_font = ImageFont.truetype(ocrb_path, mrz_font_size) if os.path.exists(ocrb_path) else field_font
+    except Exception:
+        mrz_font = field_font
+
+    for key, (fx, fy) in layout['fields'].items():
+        val = field_values.get(key, '')
+        if val:
+            draw.text((int(W * fx), int(H * fy)), val, fill=layout['text_color'], font=field_font)
+
+    mx1, my1 = layout['mrz_line1']
+    mx2, my2 = layout['mrz_line2']
+    draw.text((int(W * mx1), int(H * my1)), line1, fill=(25, 25, 25), font=mrz_font)
+    draw.text((int(W * mx2), int(H * my2)), line2, fill=(25, 25, 25), font=mrz_font)
+
+    out_buf = io.BytesIO()
+    base_img.convert("RGB").save(out_buf, format="PNG", quality=95)
+    return base64.b64encode(out_buf.getvalue()).decode('utf-8')
+
 @app.route('/api/generate-mrz', methods=['POST'])
 @login_required
 @limiter.limit("10 per minute")
@@ -796,16 +923,20 @@ def api_generate_mrz():
         return jsonify({'error': 'Insufficient credits! Please top up via USDT or M-Pesa.'}), 403
     try:
         form_data = request.form
-        doc_type = sanitize_input(form_data.get('document_type', 'P'))
-        issuing_country = sanitize_input(form_data.get('issuing_country', 'KEN'))
+        doc_type = sanitize_input(form_data.get('document_type', 'P')).upper()[:1] or 'P'
+        issuing_country = sanitize_input(form_data.get('issuing_country', 'GBR')).upper()[:3] or 'GBR'
         surname = sanitize_input(form_data.get('surname', '')).upper()
         given_names = sanitize_input(form_data.get('given_names', '')).upper()
         doc_number = sanitize_input(form_data.get('doc_number', '')).upper()
-        nationality = sanitize_input(form_data.get('nationality', 'KEN'))
+        nationality = sanitize_input(form_data.get('nationality', issuing_country)).upper()[:3]
         dob = sanitize_input(form_data.get('dob', ''))
+        issue_date = sanitize_input(form_data.get('issue_date', ''))
         expiry = sanitize_input(form_data.get('expiry', ''))
         sex = sanitize_input(form_data.get('sex', 'M')).strip().upper()[:1] or 'M'
         personal_no = sanitize_input(form_data.get('personal_no', '')).upper()
+        place_of_birth = sanitize_input(form_data.get('place_of_birth', '')).upper()
+        authority = sanitize_input(form_data.get('authority', 'HMPO' if issuing_country == 'GBR' else 'United States Department of State'))
+        template_choice = sanitize_input(form_data.get('template_choice', issuing_country)).upper()
 
         def format_mrz_date(date_str):
             if not date_str: return "000000"
@@ -843,6 +974,27 @@ def api_generate_mrz():
 
         mrz_result = f"{line1}\n{line2}"
 
+        rendered_image_b64 = None
+        if template_choice in PASSPORT_LAYOUTS:
+            visual_fields = {
+                'doc_type': doc_type,
+                'issuing_country': issuing_country,
+                'doc_number': doc_number,
+                'surname': surname,
+                'given_names': given_names,
+                'nationality': 'BRITISH CITIZEN' if template_choice == 'GBR' else 'UNITED STATES OF AMERICA',
+                'dob': format_visual_passport_date(dob, template_choice),
+                'sex': sex,
+                'place_of_birth': place_of_birth,
+                'issue_date': format_visual_passport_date(issue_date, template_choice),
+                'authority': authority,
+                'expiry': format_visual_passport_date(expiry, template_choice),
+            }
+            photo_file = request.files.get('photo')
+            rendered_image_b64 = render_passport_document(
+                template_choice, photo_file, visual_fields, line1, line2
+            )
+
         if not db_user.is_admin:
             try:
                 rows_updated = User.query.filter_by(id=db_user.id).filter(User.credits >= 1).update(
@@ -860,6 +1012,7 @@ def api_generate_mrz():
         return jsonify({
             'success': True,
             'message': mrz_result,
+            'image_base64': rendered_image_b64,
             'remaining_credits': db_user.credits
         })
     except Exception as e:
