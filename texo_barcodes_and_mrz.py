@@ -124,22 +124,22 @@ PASSPORT_LAYOUTS = {
         'photo': (0.155, 0.598, 0.214, 0.194),
         'ghost_photo': None,
         'text_color': (20, 22, 26),
-        'text_stroke': 0.35,
-        'font_size_ratio': 0.0155,
+        'text_stroke': 0.25,
+        'font_size_ratio': 0.0138,
         'mrz_font_ratio': 0.0205,
         'mrz_right_bound': 0.885,
         'row_right_bound': 0.885,
         'fields': {
             # 'doc_type', 'issuing_country', and 'nationality' are already pre-printed on uk_passport_bg.png
-            'doc_number':      (0.608, 0.565),
-            'surname':         (0.382, 0.596),
-            'given_names':     (0.382, 0.629),
-            'dob':             (0.382, 0.692),
-            'sex':             (0.382, 0.722),
-            'place_of_birth':  (0.458, 0.722),
-            'issue_date':      (0.382, 0.752),
-            'authority':       (0.608, 0.752),
-            'expiry':          (0.382, 0.783),
+            'doc_number':      (0.608, 0.578),
+            'surname':         (0.382, 0.608),
+            'given_names':     (0.382, 0.641),
+            'dob':             (0.382, 0.703),
+            'sex':             (0.382, 0.733),
+            'place_of_birth':  (0.458, 0.733),
+            'issue_date':      (0.382, 0.763),
+            'authority':       (0.608, 0.763),
+            'expiry':          (0.382, 0.793),
         },
         'mrz_line1': (0.125, 0.848),
         'mrz_line2': (0.125, 0.876),
@@ -149,37 +149,37 @@ PASSPORT_LAYOUTS = {
         'photo': (0.091, 0.596, 0.224, 0.208),
         'ghost_photo': None,
         'text_color': (22, 24, 30),
-        'text_stroke': 0.35,
-        'font_size_ratio': 0.0150,
+        'text_stroke': 0.25,
+        'font_size_ratio': 0.0135,
         'mrz_font_ratio': 0.0200,
         'mrz_right_bound': 0.865,
         'row_right_bound': 0.865,
         'fields': {
             # 'doc_type', 'issuing_country', 'nationality', and 'authority' are pre-printed on us_passport_bg.png
-            'doc_number':      (0.628, 0.558),
-            'surname':         (0.335, 0.593),
-            'given_names':     (0.335, 0.628),
-            'dob':             (0.335, 0.691),
-            'place_of_birth':  (0.335, 0.721),
-            'sex':             (0.702, 0.721),
-            'issue_date':      (0.335, 0.752),
-            'expiry':          (0.335, 0.784),
+            'doc_number':      (0.628, 0.572),
+            'surname':         (0.335, 0.605),
+            'given_names':     (0.335, 0.640),
+            'dob':             (0.335, 0.703),
+            'place_of_birth':  (0.335, 0.733),
+            'sex':             (0.702, 0.733),
+            'issue_date':      (0.335, 0.764),
+            'expiry':          (0.335, 0.795),
         },
         'mrz_line1': (0.072, 0.858),
         'mrz_line2': (0.072, 0.888),
     }
 }
 
-# --- TEMPLATE CLARITY ENHANCEMENT HELPER (Option 1 + Option 2 Combined) ---
+# --- TEMPLATE CLARITY ENHANCEMENT HELPER (Smooth Upscale Without Grain) ---
 def enhance_passport_template_image(img):
-    """Upscales low-resolution templates 2x via Lanczos and sharpens contrast/details."""
+    """Upscales low-resolution templates 2x smoothly without oversharpening background grain."""
     if img.width < 1200:
-        img = img.resize((img.width * 2, img.height * 2), Image.Resampling.LANCZOS)
+        img = img.resize((img.width * 2, img.height * 2), Image.Resampling.BICUBIC)
     r, g, b, a = img.split()
     rgb = Image.merge("RGB", (r, g, b))
-    rgb = ImageEnhance.Contrast(rgb).enhance(1.18)
-    rgb = ImageEnhance.Color(rgb).enhance(1.10)
-    rgb = rgb.filter(ImageFilter.UnsharpMask(radius=1.5, percent=140, threshold=2))
+    rgb = ImageEnhance.Contrast(rgb).enhance(1.08)
+    rgb = ImageEnhance.Color(rgb).enhance(1.05)
+    rgb = rgb.filter(ImageFilter.UnsharpMask(radius=1.0, percent=45, threshold=4))
     r2, g2, b2 = rgb.split()
     return Image.merge("RGBA", (r2, g2, b2, a))
 
