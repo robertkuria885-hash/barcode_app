@@ -127,8 +127,8 @@ CANADA_PROVINCE_IINS = {
 PASSPORT_LAYOUTS = {
     'GBR': {
         'bg_file': 'uk_passport_bg.png',
-        'photo': (0.151, 0.594, 0.218, 0.197),
-        'ghost_photo': (0.068, 0.214, 0.095, 0.115, 78),
+        'photo': (0.149, 0.600, 0.220, 0.193),
+        'ghost_photo': (0.625, 0.268, 0.105, 0.125, 78),
         'signature_box': (0.608, 0.778, 0.220, 0.032),
         'text_color': (20, 22, 26),
         'text_stroke': 0.25,
@@ -153,7 +153,7 @@ PASSPORT_LAYOUTS = {
     },
     'USA': {
         'bg_file': 'us_passport_bg.png',
-        'photo': (0.091, 0.594, 0.224, 0.205),
+        'photo': (0.072, 0.614, 0.236, 0.212),
         'ghost_photo': None,
         'signature_box': (0.340, 0.422, 0.250, 0.042),
         'text_color': (22, 24, 30),
@@ -167,11 +167,11 @@ PASSPORT_LAYOUTS = {
             'doc_number':      (0.628, 0.572),
             'surname':         (0.335, 0.605),
             'given_names':     (0.335, 0.640),
-            'dob':             (0.335, 0.695),
-            'place_of_birth':  (0.335, 0.722),
-            'sex':             (0.702, 0.722),
-            'issue_date':      (0.335, 0.753),
-            'expiry':          (0.335, 0.785),
+            'dob':             (0.335, 0.708),
+            'sex':             (0.335, 0.737),
+            'place_of_birth':  (0.485, 0.737),
+            'issue_date':      (0.335, 0.768),
+            'expiry':          (0.335, 0.799),
         },
         'mrz_line1': (0.072, 0.880),
         'mrz_line2': (0.072, 0.910),
@@ -229,32 +229,48 @@ def upgrade_saved_templates_once():
             pass
 
 def remove_photo_background(photo_img):
-    """Fast vectorized-style background removal without slow pure-Python pixel loops."""
+    """Perceptual YCbCr edge flood-fill background removal that strips studio gradients cleanly."""
     rgba = photo_img.convert("RGBA")
 
-    # Preserve existing transparency if present
+    # Preserve existing transparency if already cut out
     if rgba.getchannel("A").getextrema()[0] < 240:
         return rgba
 
-    # Work on a compact 160px thumbnail for ~5x faster segmentation
-    work_max = 160
+    work_max = 180
     scale = min(1.0, work_max / max(rgba.width, rgba.height))
     sw = max(1, int(rgba.width * scale))
     sh = max(1, int(rgba.height * scale))
     small = rgba.resize((sw, sh), Image.Resampling.BILINEAR)
     px = small.load()
 
-    # Sample top & side edges
-    border_samples = [px[x, 0][:3] for x in range(sw)]
-    border_samples += [px[0, y][:3] for y in range(int(sh * 0.7))]
-    border_samples += [px[sw - 1, y][:3] for y in range(int(sh * 0.7))]
+    def to_ycbcr(r, g, b):
+        y = 0.299 * r + 0.587 * g + 0.114 * b
+        cb = 128.0 - 0.168736 * r - 0.331264 * g + 0.5 * b
+        cr = 128.0 + 0.5 * r - 0.418688 * g - 0.081312 * b
+        return y, cb, cr
 
-    bg_r = sum(c[0] for c in border_samples) / len(border_samples)
-    bg_g = sum(c[1] for c in border_samples) / len(border_samples)
-    bg_b = sum(c[2] for c in border_samples) / len(border_samples)
+    # Sample top and upper-left/right borders to capture the background tone
+    border_samples = []
+    for x in range(sw):
+        border_samples.append(to_ycbcr(*px[x, 0][:3]))
+    for y in range(int(sh * 0.65)):
+        border_samples.append(to_ycbcr(*px[0, y][:3]))
+        border_samples.append(to_ycbcr(*px[sw - 1, y][:3]))
 
-    avg_var = sum((c[0] - bg_r) ** 2 + (c[1] - bg_g) ** 2 + (c[2] - bg_b) ** 2 for c in border_samples) / len(border_samples)
-    hard_thresh = max(1800.0, min(6800.0, avg_var * 3.2 + 2200.0))
+    bg_y = sum(c[0] for c in border_samples) / len(border_samples)
+    bg_cb = sum(c[1] for c in border_samples) / len(border_samples)
+    bg_cr = sum(c[2] for c in border_samples) / len(border_samples)
+
+    # Weight chroma (Cb, Cr) heavily so studio shadow gradients still match while skin/hair stays protected
+    def bg_dist_sq(y, cb, cr):
+        dy = (y - bg_y) * 0.55
+        dcb = (cb - bg_cb) * 2.2
+        dcr = (cr - bg_cr) * 2.2
+        return dy * dy + dcb * dcb + dcr * dcr
+
+    # Base threshold handles smooth studio gradients from top to shoulders
+    hard_thresh = 2400.0
+    step_thresh = 520.0
 
     visited = bytearray(sw * sh)
     mask_bytes = bytearray([255] * (sw * sh))
@@ -264,35 +280,59 @@ def remove_photo_background(photo_img):
         idx = y * sw + x
         if not visited[idx]:
             visited[idx] = 1
-            r, g, b, _ = px[x, y]
-            if (r - bg_r) ** 2 + (g - bg_g) ** 2 + (b - bg_b) ** 2 <= hard_thresh * 1.35:
+            y_val, cb_val, cr_val = to_ycbcr(*px[x, y][:3])
+            if bg_dist_sq(y_val, cb_val, cr_val) <= hard_thresh * 1.25:
                 mask_bytes[idx] = 0
-                queue.append((x, y))
+                queue.append((x, y, y_val, cb_val, cr_val))
 
     for x in range(sw):
         try_seed(x, 0)
-    for y in range(int(sh * 0.85)):
+    for y in range(int(sh * 0.78)):
         try_seed(0, y)
         try_seed(sw - 1, y)
 
     while queue:
-        cx, cy = queue.popleft()
-        cr, cg, cb, _ = px[cx, cy]
+        cx, cy, cy_v, ccb_v, ccr_v = queue.popleft()
         for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
             if 0 <= nx < sw and 0 <= ny < sh:
                 nidx = ny * sw + nx
                 if not visited[nidx]:
                     visited[nidx] = 1
-                    nr, ng, nb, _ = px[nx, ny]
-                    if ((nr - bg_r) ** 2 + (ng - bg_g) ** 2 + (nb - bg_b) ** 2 <= hard_thresh and
-                            (nr - cr) ** 2 + (ng - cg) ** 2 + (nb - cb) ** 2 <= 900.0):
+                    ny_v, ncb_v, ncr_v = to_ycbcr(*px[nx, ny][:3])
+                    step_d = ((ny_v - cy_v) * 0.6) ** 2 + ((ncb_v - ccb_v) * 2.0) ** 2 + ((ncr_v - ccr_v) * 2.0) ** 2
+                    if bg_dist_sq(ny_v, ncb_v, ncr_v) <= hard_thresh and step_d <= step_thresh:
                         mask_bytes[nidx] = 0
-                        queue.append((nx, ny))
+                        queue.append((nx, ny, ny_v, ncb_v, ncr_v))
 
     mask_small = Image.frombytes("L", (sw, sh), bytes(mask_bytes))
     mask_full = mask_small.resize(rgba.size, Image.Resampling.BILINEAR).filter(ImageFilter.GaussianBlur(radius=1.2))
     r, g, b, _ = rgba.split()
     return Image.merge("RGBA", (r, g, b, mask_full))
+
+def fit_portrait_no_crop(cutout_rgba, box_w, box_h):
+    """Fits any uploaded portrait inside (box_w, box_h) without clipping head or shoulders."""
+    alpha = cutout_rgba.getchannel("A")
+    # Find tight bounding box of the non-transparent person (ignore faint alpha noise < 30)
+    tight_alpha = alpha.point(lambda a: 255 if a > 30 else 0)
+    bbox = tight_alpha.getbbox()
+    subject = cutout_rgba.crop(bbox) if bbox else cutout_rgba
+
+    # Add small top headroom padding (4% of target height) so hair never touches top frame border
+    top_pad = max(2, int(box_h * 0.04))
+    avail_h = max(1, box_h - top_pad)
+    avail_w = max(1, int(box_w * 0.96))
+
+    scale = min(avail_w / max(1, subject.width), avail_h / max(1, subject.height))
+    new_w = max(1, int(subject.width * scale))
+    new_h = max(1, int(subject.height * scale))
+    resized_subject = subject.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
+    canvas = Image.new("RGBA", (box_w, box_h), (0, 0, 0, 0))
+    paste_x = (box_w - new_w) // 2
+    # Anchor shoulders to bottom of portrait frame so torso never floats mid-air
+    paste_y = max(top_pad, box_h - new_h)
+    canvas.paste(resized_subject, (paste_x, paste_y), resized_subject)
+    return canvas
 
 def draw_auto_signature(base_img, sig_box, full_name, ink_color=(24, 28, 38)):
     """Draws a realistic handwritten-style signature inside the passport signature slot."""
@@ -1070,13 +1110,13 @@ def render_passport_document(template_code, photo_file, field_values, line1, lin
 
         px, py, pw, ph = layout['photo']
         box_w, box_h = max(1, int(W * pw)), max(1, int(H * ph))
-        fitted_photo = ImageOps.fit(user_photo, (box_w, box_h), method=Image.Resampling.LANCZOS, centering=(0.5, 0.35))
+        fitted_photo = fit_portrait_no_crop(user_photo, box_w, box_h)
         base_img.paste(fitted_photo, (int(W * px), int(H * py)), fitted_photo)
 
         if layout.get('ghost_photo'):
             gx, gy, gw, gh, alpha_val = layout['ghost_photo']
             g_w, g_h = max(1, int(W * gw)), max(1, int(H * gh))
-            fitted_ghost = ImageOps.fit(user_photo, (g_w, g_h), method=Image.Resampling.LANCZOS, centering=(0.5, 0.35))
+            fitted_ghost = fit_portrait_no_crop(user_photo, g_w, g_h)
             gray_ghost = fitted_ghost.convert("L")
             # Preserve background cutout transparency while applying translucent ghost opacity to the portrait
             orig_alpha = fitted_ghost.getchannel("A")
