@@ -128,7 +128,7 @@ PASSPORT_LAYOUTS = {
     'GBR': {
         'bg_file': 'uk_passport_bg.png',
         'photo': (0.149, 0.600, 0.220, 0.193),
-        'ghost_photo': (0.558, 0.236, 0.162, 0.145, 118),
+        'ghost_photo': (0.642, 0.228, 0.165, 0.168, 118),
         'signature_box': (0.608, 0.778, 0.220, 0.032),
         'text_color': (20, 22, 26),
         'text_stroke': 0.25,
@@ -173,8 +173,8 @@ PASSPORT_LAYOUTS = {
             'issue_date':      (0.346, 0.785),
             'expiry':          (0.346, 0.821),
         },
-        'mrz_line1': (0.072, 0.870),
-        'mrz_line2': (0.072, 0.903),
+        'mrz_line1': (0.072, 0.906),
+        'mrz_line2': (0.072, 0.939),
     }
 }
 
