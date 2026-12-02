@@ -1385,6 +1385,7 @@ def api_generate_mrz():
         place_of_birth = sanitize_input(form_data.get('place_of_birth', '')).upper()
         authority = sanitize_input(form_data.get('authority', 'HMPO' if issuing_country == 'GBR' else 'United States Department of State'))
         template_choice = sanitize_input(form_data.get('template_choice', issuing_country)).upper()
+        client_render = form_data.get('client_render') == '1'
 
         def format_mrz_date(date_str):
             if not date_str: return "000000"
@@ -1423,7 +1424,7 @@ def api_generate_mrz():
         mrz_result = f"{line1}\n{line2}"
 
         rendered_image_b64 = None
-        if template_choice in PASSPORT_LAYOUTS:
+        if not client_render and template_choice in PASSPORT_LAYOUTS:
             visual_fields = {
                 'doc_type': doc_type,
                 'issuing_country': issuing_country,
@@ -1460,6 +1461,8 @@ def api_generate_mrz():
         return jsonify({
             'success': True,
             'message': mrz_result,
+            'line1': line1,
+            'line2': line2,
             'image_base64': rendered_image_b64,
             'remaining_credits': db_user.credits
         })
