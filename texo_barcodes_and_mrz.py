@@ -1431,7 +1431,7 @@ def api_generate_mrz():
     if not db_user.is_admin:
         if is_passport_layout:
             if (db_user.passport_credits or 0) < 1:
-                return jsonify({'error': 'Insufficient credits! Please top up Passport Layout credits (KES 500) via USDT or M-Pesa.'}), 403
+                return jsonify({'error': f'Insufficient credits! Please top up Passport Layout credits (KES {int(KES_PER_PASSPORT_CREDIT)}) via USDT or M-Pesa.'}), 403
         else:
             if (db_user.credits or 0) < 1:
                 return jsonify({'error': 'Insufficient credits! Please top up via USDT or M-Pesa.'}), 403
@@ -1519,7 +1519,7 @@ def api_generate_mrz():
                     db.session.commit()
                     if rows_updated == 0:
                         db.session.rollback()
-                        return jsonify({'error': 'Insufficient credits! Please top up Passport Layout credits (KES 500) via USDT or M-Pesa.'}), 403
+                        return jsonify({'error': f'Insufficient credits! Please top up Passport Layout credits (KES {int(KES_PER_PASSPORT_CREDIT)}) via USDT or M-Pesa.'}), 403
                 else:
                     rows_updated = User.query.filter_by(id=db_user.id).filter(User.credits >= 1).update(
                         {"credits": User.credits - 1}, synchronize_session=False
