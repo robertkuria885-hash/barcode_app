@@ -946,6 +946,10 @@
           const creditBadge = document.getElementById('navCreditBadge');
           if (creditBadge) creditBadge.textContent = data.remaining_credits;
         }
+        if (data.remaining_passport_credits !== undefined) {
+          const pBadge = document.getElementById('navPassportCreditBadge');
+          if (pBadge) pBadge.textContent = data.remaining_passport_credits;
+        }
 
         const tpl = templateChoiceSelect.value.toUpperCase();
         if (LAYOUTS[tpl]) {
