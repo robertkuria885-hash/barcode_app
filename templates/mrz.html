@@ -543,6 +543,59 @@
   const photoInput = document.getElementById('photo-upload');
   const extraFields = document.querySelectorAll('.template-extra-field');
 
+  // Pre-warm Render worker silently as soon as user opens /mrz
+  fetch('/ping', { cache: 'no-store' }).catch(() => {});
+
+  const LAYOUTS = {
+    GBR: {
+      bgUrl: '/static/templates/uk_passport_bg.png',
+      photo: [0.149, 0.600, 0.220, 0.193],
+      ghost: [0.642, 0.228, 0.165, 0.168, 0.46],
+      sig: [0.608, 0.778, 0.220, 0.032],
+      color: '#14161a',
+      fontRatio: 0.0135,
+      mrzRatio: 0.0205,
+      mrzRight: 0.885,
+      rowRight: 0.885,
+      fields: {
+        doc_number:     [0.608, 0.578],
+        surname:        [0.382, 0.608],
+        given_names:    [0.382, 0.641],
+        dob:            [0.382, 0.695],
+        sex:            [0.382, 0.722],
+        place_of_birth: [0.458, 0.722],
+        issue_date:     [0.382, 0.751],
+        authority:      [0.608, 0.751],
+        expiry:         [0.382, 0.781],
+      },
+      mrz1: [0.125, 0.848],
+      mrz2: [0.125, 0.876],
+    },
+    USA: {
+      bgUrl: '/static/templates/us_passport_bg.png',
+      photo: [0.072, 0.614, 0.236, 0.212],
+      ghost: null,
+      sig: [0.340, 0.422, 0.250, 0.042],
+      color: '#16181e',
+      fontRatio: 0.0130,
+      mrzRatio: 0.0200,
+      mrzRight: 0.865,
+      rowRight: 0.865,
+      fields: {
+        doc_number:     [0.648, 0.570],
+        surname:        [0.346, 0.606],
+        given_names:    [0.346, 0.641],
+        dob:            [0.346, 0.712],
+        sex:            [0.346, 0.748],
+        place_of_birth: [0.514, 0.748],
+        issue_date:     [0.346, 0.785],
+        expiry:         [0.346, 0.821],
+      },
+      mrz1: [0.072, 0.906],
+      mrz2: [0.072, 0.939],
+    }
+  };
+
   function toggleTemplateFields() {
     const val = templateChoiceSelect.value;
     const showExtra = (val === 'GBR' || val === 'USA');
@@ -608,42 +661,232 @@
   setupCountrySearch('country-search', 'issuing-country');
   setupCountrySearch('nationality-search', 'nationality');
 
-  // Downscale large phone photos in the browser to <=520px before upload (<30ms)
-  function compressPhotoForUpload(file) {
-    return new Promise((resolve) => {
-      if (!file || file.type === 'image/png') {
-        resolve(file);
-        return;
-      }
+  function loadImg(src) {
+    return new Promise((resolve, reject) => {
       const img = new Image();
-      const url = URL.createObjectURL(file);
-      img.onload = () => {
-        URL.revokeObjectURL(url);
-        const maxDim = 520;
-        let w = img.width;
-        let h = img.height;
-        if (w <= maxDim && h <= maxDim) {
-          resolve(file);
-          return;
-        }
-        const scale = maxDim / Math.max(w, h);
-        w = Math.round(w * scale);
-        h = Math.round(h * scale);
-        const canvas = document.createElement('canvas');
-        canvas.width = w;
-        canvas.height = h;
-        const ctx = canvas.getContext('2d');
-        ctx.drawImage(img, 0, 0, w, h);
-        canvas.toBlob((blob) => {
-          resolve(blob ? new File([blob], 'photo.jpg', { type: 'image/jpeg' }) : file);
-        }, 'image/jpeg', 0.88);
-      };
-      img.onerror = () => {
-        URL.revokeObjectURL(url);
-        resolve(file);
-      };
-      img.src = url;
+      img.crossOrigin = 'anonymous';
+      img.onload = () => resolve(img);
+      img.onerror = reject;
+      img.src = src;
     });
+  }
+
+  // Instant browser-side portrait background removal (<25ms on device GPU/CPU)
+  async function removeBackgroundClient(file) {
+    const url = URL.createObjectURL(file);
+    try {
+      const img = await loadImg(url);
+      const maxDim = 360;
+      const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+      const w = Math.max(40, Math.round(img.width * scale));
+      const h = Math.max(40, Math.round(img.height * scale));
+
+      const c = document.createElement('canvas');
+      c.width = w;
+      c.height = h;
+      const ctx = c.getContext('2d', { willReadFrequently: true });
+      ctx.drawImage(img, 0, 0, w, h);
+
+      const imgData = ctx.getImageData(0, 0, w, h);
+      const d = imgData.data;
+
+      let hasAlpha = false;
+      for (let i = 3; i < d.length; i += 16) {
+        if (d[i] < 240) { hasAlpha = true; break; }
+      }
+      if (hasAlpha) return c;
+
+      const samples = [];
+      for (let x = 0; x < w; x += 4) samples.push([d[x * 4], d[x * 4 + 1], d[x * 4 + 2]]);
+      for (let y = 0; y < Math.floor(h * 0.7); y += 4) {
+        const li = (y * w) * 4;
+        const ri = (y * w + (w - 1)) * 4;
+        samples.push([d[li], d[li + 1], d[li + 2]], [d[ri], d[ri + 1], d[ri + 2]]);
+      }
+
+      const visited = new Uint8Array(w * h);
+      const isBg = new Uint8Array(w * h);
+      const qx = new Int32Array(w * h);
+      const qy = new Int32Array(w * h);
+      let head = 0, tail = 0;
+
+      const isProtected = (x, y) => {
+        const nx = (x / w - 0.5) / 0.24;
+        const ny = (y / h - 0.50) / 0.34;
+        if (nx * nx + ny * ny <= 1.0) return true;
+        const sx = (x / w - 0.5) / 0.36;
+        const sy = (y / h - 0.88) / 0.18;
+        return (sx * sx + sy * sy <= 1.0);
+      };
+
+      const minRefDistSq = (r, g, b) => {
+        let best = 1e9;
+        for (let i = 0; i < samples.length; i++) {
+          const dr = r - samples[i][0], dg = g - samples[i][1], db = b - samples[i][2];
+          const dist = dr * dr + dg * dg + db * db;
+          if (dist < best) best = dist;
+        }
+        return best;
+      };
+
+      const trySeed = (x, y) => {
+        const idx = y * w + x;
+        if (visited[idx] || isProtected(x, y)) return;
+        visited[idx] = 1;
+        const p = idx * 4;
+        if (minRefDistSq(d[p], d[p + 1], d[p + 2]) <= 3400) {
+          isBg[idx] = 1;
+          qx[tail] = x; qy[tail] = y; tail++;
+        }
+      };
+
+      for (let x = 0; x < w; x++) { trySeed(x, 0); trySeed(x, Math.min(h - 1, 3)); }
+      for (let y = 0; y < Math.floor(h * 0.78); y++) {
+        trySeed(0, y); trySeed(w - 1, y);
+      }
+
+      while (head < tail) {
+        const cx = qx[head], cy = qy[head]; head++;
+        const cp = (cy * w + cx) * 4;
+        const cr = d[cp], cg = d[cp + 1], cb = d[cp + 2];
+        const dirs = [[-1, 0], [1, 0], [0, -1], [0, 1]];
+        for (let k = 0; k < 4; k++) {
+          const nx = cx + dirs[k][0], ny = cy + dirs[k][1];
+          if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+          const nidx = ny * w + nx;
+          if (visited[nidx]) continue;
+          visited[nidx] = 1;
+          if (isProtected(nx, ny)) continue;
+          const np = nidx * 4;
+          const nr = d[np], ng = d[np + 1], nb = d[np + 2];
+          const stepSq = (nr - cr) ** 2 + (ng - cg) ** 2 + (nb - cb) ** 2;
+          if (stepSq <= 750 && minRefDistSq(nr, ng, nb) <= 3800) {
+            isBg[nidx] = 1;
+            qx[tail] = nx; qy[tail] = ny; tail++;
+          }
+        }
+      }
+
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const idx = y * w + x;
+          if (isBg[idx]) {
+            d[idx * 4 + 3] = 0;
+          } else if (
+            (x > 0 && isBg[idx - 1]) || (x < w - 1 && isBg[idx + 1]) ||
+            (y > 0 && isBg[idx - w]) || (y < h - 1 && isBg[idx + w])
+          ) {
+            d[idx * 4 + 3] = 110;
+          }
+        }
+      }
+      ctx.putImageData(imgData, 0, 0);
+      return c;
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  function formatVisualDate(dateStr, style) {
+    if (!dateStr) return '';
+    const parts = dateStr.split('-');
+    if (parts.length !== 3) return dateStr;
+    const monthsEn = ['JAN','FEB','MAR','APR','MAY','JUN','JUL','AUG','SEP','OCT','NOV','DEC'];
+    const monthsFr = ['JAN','FEV','MAR','AVR','MAI','JUIN','JUIL','AOUT','SEP','OCT','NOV','DEC'];
+    const m = Math.max(0, Math.min(11, parseInt(parts[1], 10) - 1));
+    const day = parts[2].padStart(2, '0');
+    if (style === 'GBR') return `${day} ${monthsEn[m]}/${monthsFr[m]} ${parts[0].slice(2)}`;
+    const titleMonth = monthsEn[m][0] + monthsEn[m].slice(1).toLowerCase();
+    return `${day} ${titleMonth} ${parts[0]}`;
+  }
+
+  async function renderPassportClient(templateCode, values, line1, line2, photoFile) {
+    const layout = LAYOUTS[templateCode];
+    if (!layout) return null;
+
+    const bgImg = await loadImg(layout.bgUrl);
+    const W = Math.max(1100, bgImg.width);
+    const H = Math.round(W * (bgImg.height / bgImg.width));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = W;
+    canvas.height = H;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(bgImg, 0, 0, W, H);
+
+    if (photoFile) {
+      const cutout = await removeBackgroundClient(photoFile);
+      const [px, py, pw, ph] = layout.photo;
+      const boxW = W * pw, boxH = H * ph;
+      const scale = Math.min((boxW * 0.96) / cutout.width, (boxH * 0.96) / cutout.height);
+      const dw = cutout.width * scale, dh = cutout.height * scale;
+      const dx = W * px + (boxW - dw) / 2;
+      const dy = H * py + (boxH - dh);
+      ctx.drawImage(cutout, dx, dy, dw, dh);
+
+      if (layout.ghost) {
+        const [gx, gy, gw, gh, alpha] = layout.ghost;
+        const gBoxW = W * gw, gBoxH = H * gh;
+        const gScale = Math.min((gBoxW * 0.96) / cutout.width, (gBoxH * 0.96) / cutout.height);
+        const gdw = cutout.width * gScale, gdh = cutout.height * gScale;
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.filter = 'grayscale(100%) contrast(115%)';
+        ctx.drawImage(cutout, W * gx + (gBoxW - gdw) / 2, H * gy + (gBoxH - gdh), gdw, gdh);
+        ctx.restore();
+      }
+    }
+
+    ctx.fillStyle = layout.color;
+    ctx.textBaseline = 'top';
+    const baseSize = Math.max(12, Math.round(H * layout.fontRatio));
+
+    for (const [key, [fx, fy]] of Object.entries(layout.fields)) {
+      const val = (values[key] || '').trim();
+      if (!val) continue;
+      const startX = W * fx;
+      const startY = H * fy;
+      let nextX = W * layout.rowRight;
+      for (const [oKey, [ofx, ofy]] of Object.entries(layout.fields)) {
+        if (oKey !== key && Math.abs(ofy - fy) < 0.02 && ofx > fx) {
+          nextX = Math.min(nextX, W * ofx - W * 0.018);
+        }
+      }
+      const maxW = Math.max(24, nextX - startX);
+      let fSize = baseSize;
+      ctx.font = `600 ${fSize}px Arial, Helvetica, sans-serif`;
+      while (fSize > 9 && ctx.measureText(val).width > maxW) {
+        fSize--;
+        ctx.font = `600 ${fSize}px Arial, Helvetica, sans-serif`;
+      }
+      ctx.fillText(val, startX, startY);
+    }
+
+    if (layout.sig && (values.given_names || values.surname)) {
+      const [sx, sy, sw, sh] = layout.sig;
+      const parts = `${values.given_names} ${values.surname}`.trim().split(/\s+/);
+      const sigText = parts.length >= 2 ? `${parts[0][0]}. ${parts[parts.length - 1]}` : parts[0];
+      ctx.save();
+      ctx.translate(W * sx + 6, H * sy + (H * sh) * 0.15);
+      ctx.rotate(-0.04);
+      ctx.font = `italic ${Math.max(13, Math.round(H * sh * 0.65))}px Georgia, serif`;
+      ctx.fillStyle = 'rgba(22, 26, 36, 0.85)';
+      ctx.fillText(sigText, 0, 0);
+      ctx.restore();
+    }
+
+    const mrzMaxW = W * (layout.mrzRight - layout.mrz1[0]);
+    let mrzSize = Math.max(12, Math.round(H * layout.mrzRatio));
+    ctx.font = `600 ${mrzSize}px "OCR-B", "Courier New", monospace`;
+    while (mrzSize > 9 && Math.max(ctx.measureText(line1).width, ctx.measureText(line2).width) > mrzMaxW) {
+      mrzSize--;
+      ctx.font = `600 ${mrzSize}px "OCR-B", "Courier New", monospace`;
+    }
+    ctx.fillStyle = '#121418';
+    ctx.fillText(line1, W * layout.mrz1[0], H * layout.mrz1[1]);
+    ctx.fillText(line2, W * layout.mrz2[0], H * layout.mrz2[1]);
+
+    return canvas.toDataURL('image/png');
   }
 
   form.addEventListener('submit', async (event) => {
@@ -656,21 +899,22 @@
     output.textContent = 'Generating MRZ...';
 
     try {
-      const formData = new FormData(form);
-      const middleName = (formData.get('middle_name') || '').trim();
-      const givenNames = (formData.get('given_names') || '').trim();
-      if (middleName && givenNames) {
-        formData.set('given_names', `${givenNames} ${middleName}`);
-      }
+      const rawForm = new FormData(form);
+      const middleName = (rawForm.get('middle_name') || '').trim();
+      const givenNames = (rawForm.get('given_names') || '').trim();
+      const fullGiven = (middleName && givenNames) ? `${givenNames} ${middleName}` : givenNames;
 
-      if (photoInput.files && photoInput.files[0]) {
-        const optimizedPhoto = await compressPhotoForUpload(photoInput.files[0]);
-        formData.set('photo', optimizedPhoto);
+      // Send lightweight text-only payload to Render (no multi-MB image upload)
+      const apiPayload = new FormData();
+      for (const [k, v] of rawForm.entries()) {
+        if (k !== 'photo') apiPayload.append(k, v);
       }
+      apiPayload.set('given_names', fullGiven);
+      apiPayload.set('client_render', '1');
 
       const res = await fetch('/api/generate-mrz', {
         method: 'POST',
-        body: formData
+        body: apiPayload
       });
 
       const contentType = res.headers.get('content-type') || '';
@@ -684,7 +928,34 @@
         copyButton.disabled = false;
         saveButton.disabled = false;
 
-        if (data.image_base64) {
+        if (data.remaining_credits !== undefined) {
+          const creditBadge = document.getElementById('navCreditBadge');
+          if (creditBadge) creditBadge.textContent = data.remaining_credits;
+        }
+
+        const tpl = templateChoiceSelect.value.toUpperCase();
+        if (LAYOUTS[tpl]) {
+          const visualValues = {
+            doc_number: (rawForm.get('doc_number') || '').toUpperCase(),
+            surname: (rawForm.get('surname') || '').toUpperCase(),
+            given_names: fullGiven.toUpperCase(),
+            dob: formatVisualDate(rawForm.get('dob'), tpl),
+            sex: (rawForm.get('sex') || 'M').toUpperCase(),
+            place_of_birth: (rawForm.get('place_of_birth') || '').toUpperCase(),
+            issue_date: formatVisualDate(rawForm.get('issue_date'), tpl),
+            authority: rawForm.get('authority') || (tpl === 'GBR' ? 'HMPO' : 'United States Department of State'),
+            expiry: formatVisualDate(rawForm.get('expiry'), tpl),
+          };
+          const photoFile = photoInput.files && photoInput.files[0] ? photoInput.files[0] : null;
+          const dataUrl = await renderPassportClient(tpl, visualValues, data.line1, data.line2, photoFile);
+          if (dataUrl) {
+            renderedImg.src = dataUrl;
+            imgContainer.style.display = 'block';
+            downloadImgBtn.href = dataUrl;
+            downloadImgBtn.download = `mrz-${tpl.toLowerCase()}.png`;
+            downloadImgBtn.style.display = 'inline-block';
+          }
+        } else if (data.image_base64) {
           const dataUrl = `data:image/png;base64,${data.image_base64}`;
           renderedImg.src = dataUrl;
           imgContainer.style.display = 'block';
@@ -694,11 +965,6 @@
         } else {
           imgContainer.style.display = 'none';
           downloadImgBtn.style.display = 'none';
-        }
-
-        if (data.remaining_credits !== undefined) {
-          const creditBadge = document.getElementById('navCreditBadge');
-          if (creditBadge) creditBadge.textContent = data.remaining_credits;
         }
       } else {
         output.textContent = 'MRZ lines will appear here.';
