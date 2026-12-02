@@ -24,7 +24,10 @@
             <a class="nav-link text-white px-3" href="/mrz">🛂 PASSPORTS & MRZ</a>
         </div>
         <div class="navbar-nav ms-auto">
-            <a class="nav-link text-warning fw-bold" href="/checkout">Credits: <span id="creditDisplay">{{ current_user.credits if current_user.is_authenticated else 0 }}</span></a>
+            <a class="nav-link text-warning fw-bold" href="/checkout">
+                Credits: <span id="creditDisplay">{{ current_user.credits if current_user.is_authenticated else 0 }}</span> | 
+                Passport: <span id="passportCreditDisplay">{{ current_user.passport_credits or 0 if current_user.is_authenticated else 0 }}</span>
+            </a>
             <a class="nav-link text-danger" href="/logout">Logout</a>
         </div>
     </nav>
@@ -37,11 +40,19 @@
                     <h4 class="mb-0 text-success fw-bold">📱 Instant Top Up via M-Pesa</h4>
                     <span class="badge bg-success">STK Push</span>
                 </div>
-                <p class="text-muted small mb-3">Rate: <strong class="text-white">KES {{ kes_per_credit|int }} = 1 Credit</strong> • Instant Prompt to Your Phone</p>
+                <p class="text-muted small mb-3" id="mpesaRateBanner">Rate: <strong class="text-white">KES {{ kes_per_credit|int }} = 1 MRZ/Barcode Credit</strong> • Instant Prompt to Your Phone</p>
 
                 <div id="mpesaAlertBox"></div>
 
                 <form id="mpesaForm" autocomplete="off">
+                    <div class="mb-3">
+                        <label class="form-label fw-semibold small" for="mpesaCreditType">Select Credit Type:</label>
+                        <select class="form-select" id="mpesaCreditType" onchange="updateMpesaCost()">
+                            <option value="standard">MRZ & Barcode Credits (KES {{ kes_per_credit|int }} / credit)</option>
+                            <option value="passport">Passport Layout Credits (KES {{ kes_per_passport_credit|int }} / credit)</option>
+                        </select>
+                    </div>
+
                     <div class="mb-3">
                         <label class="form-label fw-semibold small" for="mpesaCreditPackage">Select Credit Package:</label>
                         <select class="form-select" id="mpesaCreditPackage" onchange="updateMpesaCost()">
@@ -73,7 +84,7 @@
             <hr class="border-secondary mt-2 mb-4">
 
             <h3 class="text-center mb-1 text-warning fw-bold">Top Up Credits (USDT)</h3>
-            <p class="text-center text-muted small mb-3">Rate: <strong>$1 USDT = 1 Credit</strong></p>
+            <p class="text-center text-muted small mb-3" id="usdtRateBanner">Rate: <strong>$1 USDT = 1 MRZ/Barcode Credit</strong></p>
             
             <!-- Instructions Banner -->
             <div class="alert alert-warning py-2 small text-center fw-bold border-warning">
@@ -98,7 +109,15 @@
 
             <form id="usdtForm">
                 <div class="mb-3">
-                    <label class="form-label fw-semibold small">Select Credit Package ($1 = 1 Credit):</label>
+                    <label class="form-label fw-semibold small" for="usdtCreditType">Select Credit Type:</label>
+                    <select class="form-select" id="usdtCreditType" onchange="updateTotalCost()">
+                        <option value="standard">MRZ & Barcode Credits ($1 USDT / credit)</option>
+                        <option value="passport">Passport Layout Credits (${{ usdt_per_passport_credit|int }} USDT / credit)</option>
+                    </select>
+                </div>
+
+                <div class="mb-3">
+                    <label class="form-label fw-semibold small" id="usdtPackageLabel">Select Credit Package ($1 = 1 Credit):</label>
                     <select class="form-select" id="creditPackage" onchange="updateTotalCost()">
                         <option value="1">1 Credit ($1 USDT)</option>
                         <option value="5">5 Credits ($5 USDT)</option>
@@ -144,6 +163,8 @@
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
     <script>
     const KES_PER_CREDIT = {{ kes_per_credit|float }};
+    const KES_PER_PASSPORT_CREDIT = {{ kes_per_passport_credit|float }};
+    const USDT_PER_PASSPORT_CREDIT = {{ usdt_per_passport_credit|float }};
     let activeMpesaPoll = null;
 
     function showSafeAlert(containerId, type, message) {
@@ -156,14 +177,27 @@
     }
 
     function updateMpesaCost() {
-        const selectedCredits = parseInt(document.getElementById('mpesaCreditPackage').value, 10) || 1;
-        const totalKes = Math.round(selectedCredits * KES_PER_CREDIT);
+        const creditType = document.getElementById('mpesaCreditType').value;
+        const unitPrice = creditType === 'passport' ? KES_PER_PASSPORT_CREDIT : KES_PER_CREDIT;
+        const label = creditType === 'passport' ? 'Passport Layout Credit' : 'MRZ/Barcode Credit';
+        const pkgSelect = document.getElementById('mpesaCreditPackage');
+        const selectedCredits = parseInt(pkgSelect.value, 10) || 1;
+
+        for (let opt of pkgSelect.options) {
+            const qty = parseInt(opt.value, 10) || 1;
+            const cost = Math.round(qty * unitPrice).toLocaleString();
+            opt.textContent = `${qty} ${qty === 1 ? 'Credit' : 'Credits'} (KES ${cost})`;
+        }
+
+        document.getElementById('mpesaRateBanner').innerHTML = `Rate: <strong class="text-white">KES ${Math.round(unitPrice)} = 1 ${label}</strong> • Instant Prompt to Your Phone`;
+        const totalKes = Math.round(selectedCredits * unitPrice);
         document.getElementById('mpesaPayableAmount').value = `KES ${totalKes.toLocaleString()}`;
     }
 
     document.getElementById('mpesaForm').addEventListener('submit', async function(e) {
         e.preventDefault();
         const phoneRaw = document.getElementById('mpesaPhoneInput').value.trim();
+        const creditType = document.getElementById('mpesaCreditType').value;
         const credits = parseInt(document.getElementById('mpesaCreditPackage').value, 10) || 1;
         const btn = document.getElementById('mpesaPayBtn');
 
@@ -186,7 +220,7 @@
             const res = await fetch('/api/paystack/stk-push', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ phone: cleanedPhone, credits: credits })
+                body: JSON.stringify({ phone: cleanedPhone, credits: credits, credit_type: creditType })
             });
             const data = await res.json();
 
@@ -224,7 +258,11 @@
                     if (typeof data.new_credits !== 'undefined') {
                         document.getElementById('creditDisplay').textContent = data.new_credits;
                     }
-                    setTimeout(() => { window.location.href = '/barcode'; }, 2000);
+                    if (typeof data.new_passport_credits !== 'undefined') {
+                        document.getElementById('passportCreditDisplay').textContent = data.new_passport_credits;
+                    }
+                    const redirectUrl = data.credit_type === 'passport' ? '/mrz' : '/barcode';
+                    setTimeout(() => { window.location.href = redirectUrl; }, 2000);
                 } else if (attempts >= 24) {
                     clearInterval(activeMpesaPoll);
                     activeMpesaPoll = null;
@@ -246,8 +284,22 @@
     }
 
     function updateTotalCost() {
-        const selectedCredits = document.getElementById('creditPackage').value;
-        document.getElementById('payableAmount').value = `${selectedCredits}.00 USDT ($${selectedCredits}.00)`;
+        const creditType = document.getElementById('usdtCreditType').value;
+        const unitUsdt = creditType === 'passport' ? USDT_PER_PASSPORT_CREDIT : 1;
+        const label = creditType === 'passport' ? 'Passport Layout Credit' : 'MRZ/Barcode Credit';
+        const pkgSelect = document.getElementById('creditPackage');
+        const selectedCredits = parseInt(pkgSelect.value, 10) || 1;
+
+        for (let opt of pkgSelect.options) {
+            const qty = parseInt(opt.value, 10) || 1;
+            const cost = qty * unitUsdt;
+            opt.textContent = `${qty} ${qty === 1 ? 'Credit' : 'Credits'} ($${cost} USDT)`;
+        }
+
+        document.getElementById('usdtRateBanner').innerHTML = `Rate: <strong>$${unitUsdt} USDT = 1 ${label}</strong>`;
+        document.getElementById('usdtPackageLabel').textContent = `Select Credit Package ($${unitUsdt} = 1 Credit):`;
+        const totalUsdt = (selectedCredits * unitUsdt).toFixed(2);
+        document.getElementById('payableAmount').value = `${totalUsdt} USDT ($${totalUsdt})`;
     }
 
     // Countdown Timer (15 Minutes)
@@ -271,6 +323,7 @@
     document.getElementById('usdtForm').addEventListener('submit', function(e) {
         e.preventDefault();
         const txid = document.getElementById('txidInput').value.trim();
+        const creditType = document.getElementById('usdtCreditType').value;
         const credits = document.getElementById('creditPackage').value;
         const btn = document.getElementById('payBtn');
         const alertBox = document.getElementById('alertBox');
@@ -284,7 +337,7 @@
         fetch('/api/verify-usdt-topup', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ txid: txid, credits: credits })
+            body: JSON.stringify({ txid: txid, credits: credits, credit_type: creditType })
         })
         .then(res => res.json())
         .then(data => {
@@ -292,8 +345,14 @@
             btn.innerText = 'VERIFY & CLAIM CREDITS';
             if(data.success) {
                 alertBox.innerHTML = `<div class="alert alert-success py-2 small">${data.message}</div>`;
-                document.getElementById('creditDisplay').innerText = data.new_credits;
-                setTimeout(() => { window.location.href = '/barcode'; }, 2000);
+                if (typeof data.new_credits !== 'undefined') {
+                    document.getElementById('creditDisplay').innerText = data.new_credits;
+                }
+                if (typeof data.new_passport_credits !== 'undefined') {
+                    document.getElementById('passportCreditDisplay').innerText = data.new_passport_credits;
+                }
+                const redirectUrl = data.credit_type === 'passport' ? '/mrz' : '/barcode';
+                setTimeout(() => { window.location.href = redirectUrl; }, 2000);
             } else {
                 alertBox.innerHTML = `<div class="alert alert-danger py-2 small">Error: ${data.error}</div>`;
             }
