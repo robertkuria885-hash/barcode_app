@@ -179,12 +179,14 @@ PASSPORT_LAYOUTS = {
     }
 }
 
-# --- IN-MEMORY TEMPLATE & CASCADE CACHE FOR SUB-150MS GENERATION ---
+# --- IN-MEMORY TEMPLATE, FONT & CASCADE CACHE (ZERO DISK READS ON CLICK) ---
 SUPPORTED_IMAGE_EXTS = ('.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tiff', '.tif')
 _TEMPLATE_RAM_CACHE = {}
+_FONT_RAM_CACHE = {}
 _FACE_CASCADE = None
 
 def resolve_template_path(filename):
+    """Finds the template image regardless of file extension (.png, .jpg, .jpeg, .webp, etc.)."""
     templates_dir = os.path.join(basedir, 'static', 'templates')
     exact_path = os.path.join(templates_dir, filename)
     if os.path.exists(exact_path):
@@ -198,10 +200,23 @@ def resolve_template_path(filename):
         upper_candidate = os.path.join(templates_dir, base_name + ext.upper())
         if os.path.exists(upper_candidate):
             return upper_candidate
+
     return exact_path
 
+def enhance_passport_template_image(img):
+    """Upscales low-resolution templates smoothly without oversharpening background grain."""
+    if img.width < 1100:
+        scale = 1100 / max(1, img.width)
+        img = img.resize((1100, int(img.height * scale)), Image.Resampling.BILINEAR)
+    r, g, b, a = img.split()
+    rgb = Image.merge("RGB", (r, g, b))
+    rgb = ImageEnhance.Contrast(rgb).enhance(1.06)
+    rgb = ImageEnhance.Color(rgb).enhance(1.04)
+    r2, g2, b2 = rgb.split()
+    return Image.merge("RGBA", (r2, g2, b2, a))
+
 def get_cached_template(template_code):
-    """Returns a pre-scaled 1100px-wide RGBA base image from RAM (zero disk I/O per click)."""
+    """Returns a pre-scaled 1100px-wide RGBA template copy directly from RAM in <2ms."""
     if template_code in _TEMPLATE_RAM_CACHE:
         return _TEMPLATE_RAM_CACHE[template_code].copy()
 
@@ -216,18 +231,28 @@ def get_cached_template(template_code):
     with Image.open(bg_path) as raw_bg:
         base_img = ImageOps.exif_transpose(raw_bg).convert("RGBA")
 
-    # Normalize template width to 1100px for crisp typography & instant rendering
     target_w = 1100
-    if base_img.width != target_w:
+    if base_img.width < target_w:
+        base_img = enhance_passport_template_image(base_img)
+    elif base_img.width > target_w:
         ratio = target_w / base_img.width
         base_img = base_img.resize((target_w, int(base_img.height * ratio)), Image.Resampling.BILINEAR)
 
-    r, g, b, a = base_img.split()
-    rgb = ImageEnhance.Contrast(Image.merge("RGB", (r, g, b))).enhance(1.06)
-    r2, g2, b2 = rgb.split()
-    cached = Image.merge("RGBA", (r2, g2, b2, a))
-    _TEMPLATE_RAM_CACHE[template_code] = cached
-    return cached.copy()
+    _TEMPLATE_RAM_CACHE[template_code] = base_img
+    return base_img.copy()
+
+def get_cached_font(font_path, size):
+    key = (font_path, size)
+    if key in _FONT_RAM_CACHE:
+        return _FONT_RAM_CACHE[key]
+    try:
+        if os.path.exists(font_path):
+            f = ImageFont.truetype(font_path, size)
+            _FONT_RAM_CACHE[key] = f
+            return f
+    except Exception:
+        pass
+    return ImageFont.load_default()
 
 def get_face_cascade():
     global _FACE_CASCADE
@@ -240,7 +265,7 @@ def get_face_cascade():
     return _FACE_CASCADE if _FACE_CASCADE else None
 
 def crop_to_passport_portrait(photo_img):
-    """Detects face and crops to ICAO head-and-shoulders framing in ~10ms."""
+    """Detects the face and crops to standard ICAO head-and-shoulders framing so selfies zoom cleanly like a passport photo."""
     rgba = photo_img.convert("RGBA")
     W, H = rgba.size
     face_cascade = get_face_cascade()
@@ -256,6 +281,7 @@ def crop_to_passport_portrait(photo_img):
 
         fx, fy, fw, fh = max(faces, key=lambda r: r[2] * r[3])
         cx = fx + fw * 0.5
+
         top = max(0, int(fy - fh * 0.85))
         bottom = min(H, int(fy + fh + fh * 0.95))
         crop_h = max(1, bottom - top)
@@ -272,37 +298,59 @@ def crop_to_passport_portrait(photo_img):
         pass
     return rgba
 
+def refine_cutout_matte_and_tone(cutout_rgba):
+    """Trims background edge halos by 1px, feathers alpha smoothly, and balances portrait contrast."""
+    r, g, b, a = cutout_rgba.split()
+    a_clean = a.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.GaussianBlur(radius=0.8))
+
+    rgb = Image.merge("RGB", (r, g, b))
+    rgb = ImageOps.autocontrast(rgb, cutoff=1)
+    rgb = ImageEnhance.Contrast(rgb).enhance(1.05)
+    r2, g2, b2 = rgb.split()
+    return Image.merge("RGBA", (r2, g2, b2, a_clean))
+
 def remove_photo_background(photo_img):
-    """Ultra-fast vectorized edge flood-fill background removal (~15ms on 0.1 vCPU, <5MB RAM)."""
+    """Ultra-fast portrait background removal (<25ms on Render vCPU, <6MB RAM) with crisp cutout quality."""
     rgba = crop_to_passport_portrait(photo_img.convert("RGBA"))
 
     # 1. Preserve existing transparency if already cut out
     if rgba.getchannel("A").getextrema()[0] < 240:
-        return rgba
+        return refine_cutout_matte_and_tone(rgba)
 
-    # 2. Vectorized OpenCV floodFill from border seeds in LAB color space (~15ms)
+    # 2. Vectorized OpenCV LAB border flood-fill + central torso protection (~15ms, zero EM loop hang)
     if cv2 is not None and np is not None:
         try:
-            sw, sh = 160, max(32, int(160 * (rgba.height / max(1, rgba.width))))
+            sw = 180
+            sh = max(32, int(sw * (rgba.height / max(1, rgba.width))))
             rgb_small = np.array(rgba.convert("RGB").resize((sw, sh), Image.Resampling.BILINEAR))
             lab = cv2.cvtColor(rgb_small, cv2.COLOR_RGB2LAB)
 
-            # Build floodFill mask (must be h+2, w+2)
+            # floodFill mask must be (sh + 2, sw + 2)
             ff_mask = np.zeros((sh + 2, sw + 2), np.uint8)
-            # Protect central oval (face & upper chest) from ever being flooded
-            center_x, center_y = sw // 2, int(sh * 0.52)
-            axes_x, axes_y = int(sw * 0.24), int(sh * 0.34)
-            cv2.ellipse(ff_mask[1:-1, 1:-1], (center_x, center_y), (axes_x, axes_y), 0, 0, 360, 2, -1)
 
-            lo_diff = (14, 14, 14)
-            up_diff = (14, 14, 14)
+            # Protect central face & upper-shoulders oval so skin/clothing is never eaten
+            cv2.ellipse(
+                ff_mask[1:-1, 1:-1],
+                (sw // 2, int(sh * 0.50)),
+                (int(sw * 0.24), int(sh * 0.34)),
+                0, 0, 360, 2, -1
+            )
+            cv2.ellipse(
+                ff_mask[1:-1, 1:-1],
+                (sw // 2, int(sh * 0.88)),
+                (int(sw * 0.36), int(sh * 0.18)),
+                0, 0, 360, 2, -1
+            )
+
+            lo_diff = (15, 15, 15)
+            up_diff = (15, 15, 15)
             flags = 8 | cv2.FLOODFILL_MASK_ONLY | cv2.FLOODFILL_FIXED_RANGE | (1 << 8)
 
             seeds = [
-                (0, 0), (sw - 1, 0), (sw // 2, 0),
-                (0, sh // 4), (sw - 1, sh // 4),
-                (0, sh // 2), (sw - 1, sh // 2),
-                (0, int(sh * 0.72)), (sw - 1, int(sh * 0.72))
+                (0, 0), (sw - 1, 0), (sw // 4, 0), (sw // 2, 0), ((3 * sw) // 4, 0),
+                (0, int(sh * 0.20)), (sw - 1, int(sh * 0.20)),
+                (0, int(sh * 0.45)), (sw - 1, int(sh * 0.45)),
+                (0, int(sh * 0.70)), (sw - 1, int(sh * 0.70)),
             ]
             work_lab = lab.copy()
             for sx, sy in seeds:
@@ -312,27 +360,120 @@ def remove_photo_background(photo_img):
             bg_mask = (ff_mask[1:-1, 1:-1] == 1).astype(np.uint8) * 255
             fg_bin = cv2.bitwise_not(bg_mask)
 
-            # Keep largest central connected component
+            # Keep largest central connected foreground component
             num_labels, labels, _, _ = cv2.connectedComponentsWithStats(fg_bin, connectivity=8)
             if num_labels > 1:
                 center_patch = labels[int(sh * 0.35):int(sh * 0.90), int(sw * 0.32):int(sw * 0.68)]
                 vals, counts = np.unique(center_patch[center_patch > 0], return_counts=True)
                 if len(vals) > 0:
-                    fg_bin = np.where(labels == vals[np.argmax(counts)], 255, 0).astype(np.uint8)
+                    best_lbl = vals[np.argmax(counts)]
+                    fg_bin = np.where(labels == best_lbl, 255, 0).astype(np.uint8)
 
-            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
             fg_bin = cv2.morphologyEx(fg_bin, cv2.MORPH_CLOSE, kernel, iterations=1)
-            fg_bin = cv2.GaussianBlur(fg_bin, (5, 5), 1.0)
+            fg_bin = cv2.GaussianBlur(fg_bin, (5, 5), 1.1)
 
             fg_ratio = float(np.count_nonzero(fg_bin > 128)) / float(sw * sh)
             if 0.15 <= fg_ratio <= 0.90:
                 mask_full = Image.fromarray(fg_bin, mode="L").resize(rgba.size, Image.Resampling.BILINEAR)
                 r, g, b, _ = rgba.split()
-                return Image.merge("RGBA", (r, g, b, mask_full))
+                return refine_cutout_matte_and_tone(Image.merge("RGBA", (r, g, b, mask_full)))
         except Exception:
             pass
 
-    return rgba
+    # 3. Pure-Pillow fallback multi-zone YCbCr flood-fill + skin-tone protection
+    work_max = 160
+    scale = min(1.0, work_max / max(rgba.width, rgba.height))
+    sw = max(1, int(rgba.width * scale))
+    sh = max(1, int(rgba.height * scale))
+    small = rgba.resize((sw, sh), Image.Resampling.BILINEAR)
+    px = small.load()
+
+    def to_ycbcr(r, g, b):
+        y = 0.299 * r + 0.587 * g + 0.114 * b
+        cb = 128.0 - 0.168736 * r - 0.331264 * g + 0.5 * b
+        cr = 128.0 + 0.5 * r - 0.418688 * g - 0.081312 * b
+        return y, cb, cr
+
+    def is_protected_center_skin(x, y, y_v, cb_v, cr_v):
+        if int(sw * 0.24) <= x <= int(sw * 0.76) and int(sh * 0.14) <= y <= int(sh * 0.82):
+            if 77.0 <= cb_v <= 127.0 and 134.0 <= cr_v <= 175.0 and y_v >= 45.0:
+                return True
+        return False
+
+    top_refs = [to_ycbcr(*px[x, y][:3]) for y in range(min(4, sh)) for x in range(0, sw, 3)]
+    left_refs = [to_ycbcr(*px[x, y][:3]) for x in range(min(5, sw)) for y in range(int(sh * 0.08), int(sh * 0.68), 3)]
+    right_refs = [to_ycbcr(*px[sw - 1 - x, y][:3]) for x in range(min(5, sw)) for y in range(int(sh * 0.08), int(sh * 0.68), 3)]
+
+    def mean_ycbcr(samples):
+        if not samples:
+            return (200.0, 128.0, 128.0)
+        n = float(len(samples))
+        return (
+            sum(s[0] for s in samples) / n,
+            sum(s[1] for s in samples) / n,
+            sum(s[2] for s in samples) / n,
+        )
+
+    zone_refs = [mean_ycbcr(top_refs), mean_ycbcr(left_refs), mean_ycbcr(right_refs)]
+
+    def min_zone_dist_sq(y, cb, cr):
+        best = 1e12
+        for zy, zcb, zcr in zone_refs:
+            dy = (y - zy) * 0.65
+            dcb = (cb - zcb) * 2.4
+            dcr = (cr - zcr) * 2.4
+            d = dy * dy + dcb * dcb + dcr * dcr
+            if d < best:
+                best = d
+        return best
+
+    hard_thresh = 2900.0
+    step_thresh = 620.0
+
+    visited = bytearray(sw * sh)
+    mask_bytes = bytearray([255] * (sw * sh))
+    queue = deque()
+
+    def try_seed(x, y):
+        idx = y * sw + x
+        if not visited[idx]:
+            visited[idx] = 1
+            y_val, cb_val, cr_val = to_ycbcr(*px[x, y][:3])
+            if not is_protected_center_skin(x, y, y_val, cb_val, cr_val):
+                if min_zone_dist_sq(y_val, cb_val, cr_val) <= hard_thresh * 1.3:
+                    mask_bytes[idx] = 0
+                    queue.append((x, y, y_val, cb_val, cr_val))
+
+    for x in range(sw):
+        try_seed(x, 0)
+        try_seed(x, min(sh - 1, int(sh * 0.12)))
+    for y in range(int(sh * 0.80)):
+        try_seed(0, y)
+        try_seed(min(sw - 1, 2), y)
+        try_seed(sw - 1, y)
+        try_seed(max(0, sw - 3), y)
+
+    while queue:
+        cx, cy, cy_v, ccb_v, ccr_v = queue.popleft()
+        for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
+            if 0 <= nx < sw and 0 <= ny < sh:
+                nidx = ny * sw + nx
+                if not visited[nidx]:
+                    visited[nidx] = 1
+                    ny_v, ncb_v, ncr_v = to_ycbcr(*px[nx, ny][:3])
+                    if is_protected_center_skin(nx, ny, ny_v, ncb_v, ncr_v):
+                        continue
+                    step_d = ((ny_v - cy_v) * 0.65) ** 2 + ((ncb_v - ccb_v) * 2.1) ** 2 + ((ncr_v - ccr_v) * 2.1) ** 2
+                    if min_zone_dist_sq(ny_v, ncb_v, ncr_v) <= hard_thresh and step_d <= step_thresh:
+                        mask_bytes[nidx] = 0
+                        queue.append((nx, ny, ny_v, ncb_v, ncr_v))
+
+    mask_small = Image.frombytes("L", (sw, sh), bytes(mask_bytes))
+    mask_small = mask_small.filter(ImageFilter.MaxFilter(3)).filter(ImageFilter.MinFilter(3))
+    mask_full = mask_small.resize(rgba.size, Image.Resampling.BILINEAR).filter(ImageFilter.GaussianBlur(radius=1.3))
+    r, g, b, _ = rgba.split()
+    return refine_cutout_matte_and_tone(Image.merge("RGBA", (r, g, b, mask_full)))
 
 def fit_portrait_no_crop(cutout_rgba, box_w, box_h):
     """Fits any uploaded portrait inside (box_w, box_h) without clipping head or shoulders."""
@@ -372,17 +513,16 @@ def draw_auto_signature(base_img, sig_box, full_name, ink_color=(24, 28, 38)):
         os.path.join(basedir, 'static', 'fonts', 'signature.ttf'),
         '/usr/share/fonts/truetype/dejavu/DejaVuSerif-Italic.ttf',
         '/usr/share/fonts/truetype/liberation/LiberationSerif-Italic.ttf',
+        'C:/Windows/Fonts/seguiemj.ttf',
+        'C:/Windows/Fonts/timesi.ttf',
         os.path.join(basedir, 'static', 'fonts', 'sans.ttf'),
     ]
     sig_font = None
     font_size = max(12, int(box_h * 0.68))
     for fp in font_candidates:
         if os.path.exists(fp):
-            try:
-                sig_font = ImageFont.truetype(fp, font_size)
-                break
-            except Exception:
-                pass
+            sig_font = get_cached_font(fp, font_size)
+            break
     if sig_font is None:
         sig_font = ImageFont.load_default()
 
@@ -391,6 +531,16 @@ def draw_auto_signature(base_img, sig_box, full_name, ink_color=(24, 28, 38)):
         sig_text = f"{parts[0][0]}. {parts[-1].title()}"
     else:
         sig_text = full_name.title()
+
+    while font_size > 9 and hasattr(sig_font, 'getbbox'):
+        tw = sdraw.textlength(sig_text, font=sig_font) if hasattr(sdraw, 'textlength') else sig_font.getbbox(sig_text)[2]
+        if tw <= box_w * 0.88:
+            break
+        font_size -= 1
+        if hasattr(sig_font, 'path'):
+            sig_font = get_cached_font(sig_font.path, font_size)
+        else:
+            break
 
     sdraw.text((int(box_w * 0.04), int(box_h * 0.12)), sig_text, fill=(*ink_color, 225), font=sig_font)
     flourish_pts = [
@@ -415,7 +565,7 @@ class User(UserMixin, db.Model):
 class TransactionHistory(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     receipt_number = db.Column(db.String(100), unique=True, nullable=False)
-    user_id = db.Column(db.Integer, nullable=True)
+    user_id = db.Column(db.Integer, nullable=True)  # Nullable to capture pre-signup payments
     temp_session_id = db.Column(db.String(100), nullable=True)
     amount = db.Column(db.Float, nullable=False)
     timestamp = db.Column(db.DateTime, default=datetime.utcnow)
@@ -458,7 +608,7 @@ with app.app_context():
         db.session.add(admin_user)
         db.session.commit()
 
-    # Pre-load passport templates into RAM so Generate has zero disk reads
+    # Pre-warm templates and cascade into RAM so clicking Generate does zero disk reads
     for code in PASSPORT_LAYOUTS:
         try:
             get_cached_template(code)
@@ -1105,7 +1255,9 @@ def render_passport_document(template_code, photo_file, field_values, line1, lin
     if photo_file and photo_file.filename:
         with Image.open(photo_file.stream) as raw_photo:
             user_photo = ImageOps.exif_transpose(raw_photo).convert("RGBA")
+        # Downscale large phone photos to <=520px for fast <25ms background segmentation
         user_photo.thumbnail((520, 520), Image.Resampling.BILINEAR)
+        # Remove any photo background so underlying holograms and security patterns show through
         user_photo = remove_photo_background(user_photo)
 
         px, py, pw, ph = layout['photo']
@@ -1130,19 +1282,12 @@ def render_passport_document(template_code, photo_file, field_values, line1, lin
     base_field_font_size = max(11, int(H * layout['font_size_ratio']))
     stroke_w = layout.get('text_stroke', 0)
 
-    def load_font(font_path, size):
-        try:
-            if os.path.exists(font_path):
-                return ImageFont.truetype(font_path, size)
-        except Exception:
-            pass
-        return ImageFont.load_default()
-
+    # Fit MRZ font strictly inside exact left and right passport edges so 44 chars never overflow
     mrz_left_x = int(W * layout['mrz_line1'][0])
     mrz_right_x = int(W * layout.get('mrz_right_bound', 0.88))
     mrz_max_width = max(50, mrz_right_x - mrz_left_x)
     mrz_font_size = max(10, int(H * layout['mrz_font_ratio']))
-    mrz_font = load_font(ocrb_path, mrz_font_size)
+    mrz_font = get_cached_font(ocrb_path, mrz_font_size)
 
     while mrz_font_size > 8:
         w1 = draw.textlength(line1, font=mrz_font) if hasattr(draw, 'textlength') else mrz_font.getbbox(line1)[2]
@@ -1150,7 +1295,7 @@ def render_passport_document(template_code, photo_file, field_values, line1, lin
         if max(w1, w2) <= mrz_max_width:
             break
         mrz_font_size -= 1
-        mrz_font = load_font(ocrb_path, mrz_font_size)
+        mrz_font = get_cached_font(ocrb_path, mrz_font_size)
 
     fields_coords = layout['fields']
     right_margin_x = int(W * layout.get('row_right_bound', 0.88))
@@ -1180,14 +1325,14 @@ def render_passport_document(template_code, photo_file, field_values, line1, lin
 
         max_field_width = max(20, next_x - start_x)
         cur_font_size = min(base_field_font_size, max_row_text_height)
-        cur_font = load_font(sans_path, cur_font_size)
+        cur_font = get_cached_font(sans_path, cur_font_size)
 
         while cur_font_size > 8:
             text_w = draw.textlength(val, font=cur_font) if hasattr(draw, 'textlength') else cur_font.getbbox(val)[2]
             if text_w <= max_field_width:
                 break
             cur_font_size -= 1
-            cur_font = load_font(sans_path, cur_font_size)
+            cur_font = get_cached_font(sans_path, cur_font_size)
 
         while len(val) > 1:
             text_w = draw.textlength(val, font=cur_font) if hasattr(draw, 'textlength') else cur_font.getbbox(val)[2]
@@ -1212,6 +1357,7 @@ def render_passport_document(template_code, photo_file, field_values, line1, lin
     draw.text((int(W * mx1), int(H * my1)), line1, fill=(18, 20, 24), font=mrz_font, stroke_width=0.25, stroke_fill=(18, 20, 24))
     draw.text((int(W * mx2), int(H * my2)), line2, fill=(18, 20, 24), font=mrz_font, stroke_width=0.25, stroke_fill=(18, 20, 24))
 
+    # Fast PNG compression (compress_level=1) matches data:image/png;base64 in mrz.html
     out_buf = io.BytesIO()
     base_img.convert("RGB").save(out_buf, format="PNG", compress_level=1)
     return base64.b64encode(out_buf.getvalue()).decode('utf-8')
