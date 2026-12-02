@@ -78,7 +78,7 @@ talisman = Talisman(app, content_security_policy={
     'default-src': ["'self'", "https://cdn.jsdelivr.net"],
     'script-src': ["'self'", "https://cdn.jsdelivr.net", "https://js.paystack.co", "'unsafe-inline'"],
     'style-src': ["'self'", "https://cdn.jsdelivr.net", "'unsafe-inline'"],
-    'img-src': ["'self'", "data:"],
+    'img-src': ["'self'", "data:", "blob:"],
     'connect-src': ["'self'", "https://api.paystack.co"],
     'frame-src': ["'self'", "https://checkout.paystack.com"]
 })
