@@ -548,7 +548,7 @@
 
   const LAYOUTS = {
     GBR: {
-      bgUrl: '/static/templates/uk_passport_bg.png',
+      bgBase: '/static/templates/uk_passport_bg',
       photo: [0.149, 0.600, 0.220, 0.193],
       ghost: [0.642, 0.228, 0.165, 0.168, 0.46],
       sig: [0.608, 0.778, 0.220, 0.032],
@@ -572,7 +572,7 @@
       mrz2: [0.125, 0.876],
     },
     USA: {
-      bgUrl: '/static/templates/us_passport_bg.png',
+      bgBase: '/static/templates/us_passport_bg',
       photo: [0.072, 0.614, 0.236, 0.212],
       ghost: null,
       sig: [0.340, 0.422, 0.250, 0.042],
@@ -668,6 +668,16 @@
       img.onerror = () => reject(new Error(`Failed to load image: ${src.slice(0, 60)}`));
       img.src = src;
     });
+  }
+
+  async function loadTemplateBg(basePath) {
+    const exts = ['.png', '.jpg', '.jpeg', '.webp', '.PNG', '.JPG', '.JPEG'];
+    for (const ext of exts) {
+      try {
+        return await loadImg(basePath + ext);
+      } catch (_) {}
+    }
+    throw new Error(`Template background not found at ${basePath}.(png|jpg|jpeg|webp)`);
   }
 
   function readFileAsDataUrl(file) {
@@ -808,7 +818,7 @@
     const layout = LAYOUTS[templateCode];
     if (!layout) return null;
 
-    const bgImg = await loadImg(layout.bgUrl);
+    const bgImg = await loadTemplateBg(layout.bgBase);
     const W = Math.max(1100, bgImg.width);
     const H = Math.round(W * (bgImg.height / bgImg.width));
 
