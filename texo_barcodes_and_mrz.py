@@ -170,7 +170,27 @@ PASSPORT_LAYOUTS = {
     }
 }
 
-# --- TEMPLATE CLARITY ENHANCEMENT HELPER (Smooth Upscale Without Grain) ---
+# --- TEMPLATE FORMAT RESOLVER & CLARITY ENHANCEMENT HELPER ---
+SUPPORTED_IMAGE_EXTS = ('.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tiff', '.tif')
+
+def resolve_template_path(filename):
+    """Finds the template image regardless of file extension (.png, .jpg, .jpeg, .webp, etc.)."""
+    templates_dir = os.path.join(basedir, 'static', 'templates')
+    exact_path = os.path.join(templates_dir, filename)
+    if os.path.exists(exact_path):
+        return exact_path
+
+    base_name, _ = os.path.splitext(filename)
+    for ext in SUPPORTED_IMAGE_EXTS:
+        candidate = os.path.join(templates_dir, base_name + ext)
+        if os.path.exists(candidate):
+            return candidate
+        upper_candidate = os.path.join(templates_dir, base_name + ext.upper())
+        if os.path.exists(upper_candidate):
+            return upper_candidate
+
+    return exact_path
+
 def enhance_passport_template_image(img):
     """Upscales low-resolution templates 2x smoothly without oversharpening background grain."""
     if img.width < 1200:
@@ -184,17 +204,19 @@ def enhance_passport_template_image(img):
     return Image.merge("RGBA", (r2, g2, b2, a))
 
 def upgrade_saved_templates_once():
-    """One-time upgrade of saved template PNGs on startup if still low-resolution."""
-    templates_dir = os.path.join(basedir, 'static', 'templates')
+    """One-time upgrade/conversion of saved templates on startup into high-res PNGs."""
     for layout in PASSPORT_LAYOUTS.values():
-        path = os.path.join(templates_dir, layout['bg_file'])
+        path = resolve_template_path(layout['bg_file'])
         if not os.path.exists(path):
             continue
         try:
+            ext = os.path.splitext(path)[1].lower()
+            target_png = os.path.splitext(path)[0] + '.png'
             with Image.open(path) as raw_img:
-                if raw_img.width < 1200:
+                raw_img = ImageOps.exif_transpose(raw_img)
+                if raw_img.width < 1200 or ext != '.png':
                     upgraded = enhance_passport_template_image(raw_img.convert("RGBA"))
-                    upgraded.save(path, format="PNG", optimize=True)
+                    upgraded.save(target_png, format="PNG", optimize=True)
         except Exception:
             pass
 
@@ -891,16 +913,18 @@ def render_passport_document(template_code, photo_file, field_values, line1, lin
     if not layout:
         return None
 
-    bg_path = os.path.join(basedir, 'static', 'templates', layout['bg_file'])
+    bg_path = resolve_template_path(layout['bg_file'])
     if not os.path.exists(bg_path):
-        raise FileNotFoundError(f"Template background missing: static/templates/{layout['bg_file']}")
+        raise FileNotFoundError(f"Template background missing in static/templates/ for: {layout['bg_file']}")
 
-    base_img = Image.open(bg_path).convert("RGBA")
+    with Image.open(bg_path) as raw_bg:
+        base_img = ImageOps.exif_transpose(raw_bg).convert("RGBA")
     base_img = enhance_passport_template_image(base_img)
     W, H = base_img.size
 
     if photo_file and photo_file.filename:
-        user_photo = Image.open(photo_file.stream).convert("RGBA")
+        with Image.open(photo_file.stream) as raw_photo:
+            user_photo = ImageOps.exif_transpose(raw_photo).convert("RGBA")
         px, py, pw, ph = layout['photo']
         box_w, box_h = max(1, int(W * pw)), max(1, int(H * ph))
         fitted_photo = ImageOps.fit(user_photo, (box_w, box_h), method=Image.Resampling.LANCZOS, centering=(0.5, 0.35))
