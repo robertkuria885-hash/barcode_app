@@ -24,9 +24,10 @@ import qrcode
 from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageEnhance, ImageFilter
 
 try:
-    from rembg import remove as rembg_remove
+    from rembg import remove as rembg_remove, new_session as rembg_new_session
 except Exception:
     rembg_remove = None
+    rembg_new_session = None
 
 try:
     import numpy as np
@@ -34,6 +35,20 @@ try:
 except Exception:
     np = None
     cv2 = None
+
+_REMBG_HUMAN_SESSION = None
+
+def get_rembg_session():
+    global _REMBG_HUMAN_SESSION
+    if _REMBG_HUMAN_SESSION is None and rembg_new_session is not None:
+        try:
+            _REMBG_HUMAN_SESSION = rembg_new_session("u2net_human_seg")
+        except Exception:
+            try:
+                _REMBG_HUMAN_SESSION = rembg_new_session("u2net")
+            except Exception:
+                _REMBG_HUMAN_SESSION = False
+    return _REMBG_HUMAN_SESSION if _REMBG_HUMAN_SESSION else None
 
 # Load environment variables
 load_dotenv()
@@ -235,24 +250,75 @@ def upgrade_saved_templates_once():
         except Exception:
             pass
 
-def remove_photo_background(photo_img):
-    """Multi-stage portrait background removal (rembg neural matting -> OpenCV GrabCut -> multi-zone chroma/edge flood-fill)."""
+def crop_to_passport_portrait(photo_img):
+    """Detects the face and crops to standard ICAO head-and-shoulders framing so selfies zoom cleanly like a passport photo."""
     rgba = photo_img.convert("RGBA")
+    W, H = rgba.size
+    if W < 40 or H < 40 or cv2 is None or np is None:
+        return rgba
+
+    try:
+        rgb = np.array(rgba.convert("RGB"))
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        cascade_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
+        face_cascade = cv2.CascadeClassifier(cascade_path)
+        faces = face_cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(int(W * 0.14), int(H * 0.14)))
+        if len(faces) == 0:
+            return rgba
+
+        # Pick the largest detected face
+        fx, fy, fw, fh = max(faces, key=lambda r: r[2] * r[3])
+        cx = fx + fw * 0.5
+
+        # Standard passport framing: crown/hat above face (~0.85 * fh), chin to upper-chest (~0.95 * fh)
+        top = max(0, int(fy - fh * 0.85))
+        bottom = min(H, int(fy + fh + fh * 0.95))
+        crop_h = max(1, bottom - top)
+
+        # Maintain ~0.82 passport aspect ratio (width / height) centered on the face
+        target_w = int(crop_h * 0.82)
+        left = max(0, int(cx - target_w * 0.5))
+        right = min(W, left + target_w)
+        if right - left < target_w and left > 0:
+            left = max(0, right - target_w)
+
+        if (right - left) >= int(fw * 1.3) and (bottom - top) >= int(fh * 1.6):
+            return rgba.crop((left, top, right, bottom))
+    except Exception:
+        pass
+    return rgba
+
+def refine_cutout_matte_and_tone(cutout_rgba):
+    """Trims background edge halos by 1px, feathers alpha smoothly, and balances portrait contrast."""
+    r, g, b, a = cutout_rgba.split()
+    # Slight 1px alpha erosion + soft blur eliminates light/cream halo fringes along shoulders & hair
+    a_clean = a.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.GaussianBlur(radius=0.8))
+
+    rgb = Image.merge("RGB", (r, g, b))
+    rgb = ImageOps.autocontrast(rgb, cutoff=1)
+    rgb = ImageEnhance.Contrast(rgb).enhance(1.05)
+    r2, g2, b2 = rgb.split()
+    return Image.merge("RGBA", (r2, g2, b2, a_clean))
+
+def remove_photo_background(photo_img):
+    """Multi-stage portrait background removal (u2net_human_seg neural matting -> OpenCV GrabCut -> multi-zone chroma/edge flood-fill)."""
+    rgba = crop_to_passport_portrait(photo_img.convert("RGBA"))
 
     # 1. Preserve existing transparency if already cut out
     if rgba.getchannel("A").getextrema()[0] < 240:
-        return rgba
+        return refine_cutout_matte_and_tone(rgba)
 
-    # 2. Primary neural matting via rembg (if installed in environment)
+    # 2. Primary neural human matting via rembg (u2net_human_seg)
     if rembg_remove is not None:
         try:
             buf = io.BytesIO()
             rgba.save(buf, format="PNG")
-            cut_bytes = rembg_remove(buf.getvalue())
+            session_obj = get_rembg_session()
+            cut_bytes = rembg_remove(buf.getvalue(), session=session_obj) if session_obj else rembg_remove(buf.getvalue())
             cut_img = Image.open(io.BytesIO(cut_bytes)).convert("RGBA")
             alpha_ext = cut_img.getchannel("A").getextrema()
             if alpha_ext[0] < 240 and alpha_ext[1] > 50:
-                return cut_img
+                return refine_cutout_matte_and_tone(cut_img)
         except Exception:
             pass
 
@@ -308,7 +374,7 @@ def remove_photo_background(photo_img):
             if 0.15 <= fg_ratio <= 0.88:
                 mask_full = Image.fromarray(fg_bin, mode="L").resize(rgba.size, Image.Resampling.BILINEAR)
                 r, g, b, _ = rgba.split()
-                return Image.merge("RGBA", (r, g, b, mask_full))
+                return refine_cutout_matte_and_tone(Image.merge("RGBA", (r, g, b, mask_full)))
         except Exception:
             pass
 
@@ -407,7 +473,7 @@ def remove_photo_background(photo_img):
     mask_small = mask_small.filter(ImageFilter.MaxFilter(3)).filter(ImageFilter.MinFilter(3))
     mask_full = mask_small.resize(rgba.size, Image.Resampling.BILINEAR).filter(ImageFilter.GaussianBlur(radius=1.3))
     r, g, b, _ = rgba.split()
-    return Image.merge("RGBA", (r, g, b, mask_full))
+    return refine_cutout_matte_and_tone(Image.merge("RGBA", (r, g, b, mask_full)))
 
 def fit_portrait_no_crop(cutout_rgba, box_w, box_h):
     """Fits any uploaded portrait inside (box_w, box_h) without clipping head or shoulders."""
