@@ -7,6 +7,7 @@ import hashlib
 import uuid
 import requests
 import time
+from collections import deque
 from datetime import datetime, timedelta
 from flask import Flask, render_template, request, redirect, url_for, flash, jsonify, session
 from flask_sqlalchemy import SQLAlchemy
@@ -21,6 +22,11 @@ from flask_limiter.util import get_remote_address
 from flask_talisman import Talisman
 import qrcode
 from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageEnhance, ImageFilter
+
+try:
+    from rembg import remove as rembg_remove
+except Exception:
+    rembg_remove = None
 
 # Load environment variables
 load_dotenv()
@@ -121,11 +127,12 @@ CANADA_PROVINCE_IINS = {
 PASSPORT_LAYOUTS = {
     'GBR': {
         'bg_file': 'uk_passport_bg.png',
-        'photo': (0.155, 0.598, 0.214, 0.194),
-        'ghost_photo': None,
+        'photo': (0.151, 0.594, 0.218, 0.197),
+        'ghost_photo': (0.068, 0.214, 0.095, 0.115, 78),
+        'signature_box': (0.608, 0.778, 0.220, 0.032),
         'text_color': (20, 22, 26),
         'text_stroke': 0.25,
-        'font_size_ratio': 0.0138,
+        'font_size_ratio': 0.0135,
         'mrz_font_ratio': 0.0205,
         'mrz_right_bound': 0.885,
         'row_right_bound': 0.885,
@@ -134,23 +141,24 @@ PASSPORT_LAYOUTS = {
             'doc_number':      (0.608, 0.578),
             'surname':         (0.382, 0.608),
             'given_names':     (0.382, 0.641),
-            'dob':             (0.382, 0.703),
-            'sex':             (0.382, 0.733),
-            'place_of_birth':  (0.458, 0.733),
-            'issue_date':      (0.382, 0.763),
-            'authority':       (0.608, 0.763),
-            'expiry':          (0.382, 0.793),
+            'dob':             (0.382, 0.695),
+            'sex':             (0.382, 0.722),
+            'place_of_birth':  (0.458, 0.722),
+            'issue_date':      (0.382, 0.751),
+            'authority':       (0.608, 0.751),
+            'expiry':          (0.382, 0.781),
         },
         'mrz_line1': (0.125, 0.848),
         'mrz_line2': (0.125, 0.876),
     },
     'USA': {
         'bg_file': 'us_passport_bg.png',
-        'photo': (0.091, 0.596, 0.224, 0.208),
+        'photo': (0.091, 0.594, 0.224, 0.205),
         'ghost_photo': None,
+        'signature_box': (0.340, 0.422, 0.250, 0.042),
         'text_color': (22, 24, 30),
         'text_stroke': 0.25,
-        'font_size_ratio': 0.0135,
+        'font_size_ratio': 0.0132,
         'mrz_font_ratio': 0.0200,
         'mrz_right_bound': 0.865,
         'row_right_bound': 0.865,
@@ -159,14 +167,14 @@ PASSPORT_LAYOUTS = {
             'doc_number':      (0.628, 0.572),
             'surname':         (0.335, 0.605),
             'given_names':     (0.335, 0.640),
-            'dob':             (0.335, 0.703),
-            'place_of_birth':  (0.335, 0.733),
-            'sex':             (0.702, 0.733),
-            'issue_date':      (0.335, 0.764),
-            'expiry':          (0.335, 0.795),
+            'dob':             (0.335, 0.695),
+            'place_of_birth':  (0.335, 0.722),
+            'sex':             (0.702, 0.722),
+            'issue_date':      (0.335, 0.753),
+            'expiry':          (0.335, 0.785),
         },
-        'mrz_line1': (0.072, 0.858),
-        'mrz_line2': (0.072, 0.888),
+        'mrz_line1': (0.072, 0.880),
+        'mrz_line2': (0.072, 0.910),
     }
 }
 
@@ -219,6 +227,134 @@ def upgrade_saved_templates_once():
                     upgraded.save(target_png, format="PNG", optimize=True)
         except Exception:
             pass
+
+def remove_photo_background(photo_img):
+    """Fast vectorized-style background removal without slow pure-Python pixel loops."""
+    rgba = photo_img.convert("RGBA")
+
+    # Preserve existing transparency if present
+    if rgba.getchannel("A").getextrema()[0] < 240:
+        return rgba
+
+    # Work on a compact 160px thumbnail for ~5x faster segmentation
+    work_max = 160
+    scale = min(1.0, work_max / max(rgba.width, rgba.height))
+    sw = max(1, int(rgba.width * scale))
+    sh = max(1, int(rgba.height * scale))
+    small = rgba.resize((sw, sh), Image.Resampling.BILINEAR)
+    px = small.load()
+
+    # Sample top & side edges
+    border_samples = [px[x, 0][:3] for x in range(sw)]
+    border_samples += [px[0, y][:3] for y in range(int(sh * 0.7))]
+    border_samples += [px[sw - 1, y][:3] for y in range(int(sh * 0.7))]
+
+    bg_r = sum(c[0] for c in border_samples) / len(border_samples)
+    bg_g = sum(c[1] for c in border_samples) / len(border_samples)
+    bg_b = sum(c[2] for c in border_samples) / len(border_samples)
+
+    avg_var = sum((c[0] - bg_r) ** 2 + (c[1] - bg_g) ** 2 + (c[2] - bg_b) ** 2 for c in border_samples) / len(border_samples)
+    hard_thresh = max(1800.0, min(6800.0, avg_var * 3.2 + 2200.0))
+
+    visited = bytearray(sw * sh)
+    mask_bytes = bytearray([255] * (sw * sh))
+    queue = deque()
+
+    def try_seed(x, y):
+        idx = y * sw + x
+        if not visited[idx]:
+            visited[idx] = 1
+            r, g, b, _ = px[x, y]
+            if (r - bg_r) ** 2 + (g - bg_g) ** 2 + (b - bg_b) ** 2 <= hard_thresh * 1.35:
+                mask_bytes[idx] = 0
+                queue.append((x, y))
+
+    for x in range(sw):
+        try_seed(x, 0)
+    for y in range(int(sh * 0.85)):
+        try_seed(0, y)
+        try_seed(sw - 1, y)
+
+    while queue:
+        cx, cy = queue.popleft()
+        cr, cg, cb, _ = px[cx, cy]
+        for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
+            if 0 <= nx < sw and 0 <= ny < sh:
+                nidx = ny * sw + nx
+                if not visited[nidx]:
+                    visited[nidx] = 1
+                    nr, ng, nb, _ = px[nx, ny]
+                    if ((nr - bg_r) ** 2 + (ng - bg_g) ** 2 + (nb - bg_b) ** 2 <= hard_thresh and
+                            (nr - cr) ** 2 + (ng - cg) ** 2 + (nb - cb) ** 2 <= 900.0):
+                        mask_bytes[nidx] = 0
+                        queue.append((nx, ny))
+
+    mask_small = Image.frombytes("L", (sw, sh), bytes(mask_bytes))
+    mask_full = mask_small.resize(rgba.size, Image.Resampling.BILINEAR).filter(ImageFilter.GaussianBlur(radius=1.2))
+    r, g, b, _ = rgba.split()
+    return Image.merge("RGBA", (r, g, b, mask_full))
+
+def draw_auto_signature(base_img, sig_box, full_name, ink_color=(24, 28, 38)):
+    """Draws a realistic handwritten-style signature inside the passport signature slot."""
+    if not sig_box or not full_name:
+        return
+    W, H = base_img.size
+    sx, sy, sw, sh = sig_box
+    box_w = max(40, int(W * sw))
+    box_h = max(16, int(H * sh))
+
+    sig_layer = Image.new("RGBA", (box_w, box_h), (0, 0, 0, 0))
+    sdraw = ImageDraw.Draw(sig_layer)
+
+    # Prefer script/italic fonts if available on the system, fallback to sans
+    font_candidates = [
+        os.path.join(basedir, 'static', 'fonts', 'signature.ttf'),
+        '/usr/share/fonts/truetype/dejavu/DejaVuSerif-Italic.ttf',
+        '/usr/share/fonts/truetype/liberation/LiberationSerif-Italic.ttf',
+        'C:/Windows/Fonts/seguiemj.ttf',
+        'C:/Windows/Fonts/timesi.ttf',
+        os.path.join(basedir, 'static', 'fonts', 'sans.ttf'),
+    ]
+    sig_font = None
+    font_size = max(12, int(box_h * 0.68))
+    for fp in font_candidates:
+        if os.path.exists(fp):
+            try:
+                sig_font = ImageFont.truetype(fp, font_size)
+                break
+            except Exception:
+                pass
+    if sig_font is None:
+        sig_font = ImageFont.load_default()
+
+    parts = [p for p in full_name.strip().split() if p]
+    if len(parts) >= 2:
+        sig_text = f"{parts[0][0]}. {parts[-1].title()}"
+    else:
+        sig_text = full_name.title()
+
+    while font_size > 9 and hasattr(sig_font, 'getbbox'):
+        tw = sdraw.textlength(sig_text, font=sig_font) if hasattr(sdraw, 'textlength') else sig_font.getbbox(sig_text)[2]
+        if tw <= box_w * 0.88:
+            break
+        font_size -= 1
+        try:
+            sig_font = ImageFont.truetype(sig_font.path, font_size)
+        except Exception:
+            break
+
+    # Subtle slanted handwritten flourish underline + signature text
+    sdraw.text((int(box_w * 0.04), int(box_h * 0.12)), sig_text, fill=(*ink_color, 225), font=sig_font)
+    flourish_pts = [
+        (int(box_w * 0.03), int(box_h * 0.84)),
+        (int(box_w * 0.35), int(box_h * 0.72)),
+        (int(box_w * 0.72), int(box_h * 0.82)),
+        (int(box_w * 0.92), int(box_h * 0.68)),
+    ]
+    sdraw.line(flourish_pts, fill=(*ink_color, 185), width=max(1, int(box_h * 0.055)))
+
+    tilted = sig_layer.rotate(3.5, resample=Image.Resampling.BICUBIC, expand=False)
+    base_img.paste(tilted, (int(W * sx), int(H * sy)), tilted)
 
 # --- DATABASE MODELS ---
 class User(UserMixin, db.Model):
@@ -919,12 +1055,19 @@ def render_passport_document(template_code, photo_file, field_values, line1, lin
 
     with Image.open(bg_path) as raw_bg:
         base_img = ImageOps.exif_transpose(raw_bg).convert("RGBA")
-    base_img = enhance_passport_template_image(base_img)
+    if base_img.width < 1200:
+        base_img = enhance_passport_template_image(base_img)
+    elif base_img.height > 1800:
+        ratio = 1800 / base_img.height
+        base_img = base_img.resize((int(base_img.width * ratio), 1800), Image.Resampling.BILINEAR)
     W, H = base_img.size
 
     if photo_file and photo_file.filename:
         with Image.open(photo_file.stream) as raw_photo:
             user_photo = ImageOps.exif_transpose(raw_photo).convert("RGBA")
+        # Remove any photo background so underlying holograms and security patterns show through
+        user_photo = remove_photo_background(user_photo)
+
         px, py, pw, ph = layout['photo']
         box_w, box_h = max(1, int(W * pw)), max(1, int(H * ph))
         fitted_photo = ImageOps.fit(user_photo, (box_w, box_h), method=Image.Resampling.LANCZOS, centering=(0.5, 0.35))
@@ -933,10 +1076,12 @@ def render_passport_document(template_code, photo_file, field_values, line1, lin
         if layout.get('ghost_photo'):
             gx, gy, gw, gh, alpha_val = layout['ghost_photo']
             g_w, g_h = max(1, int(W * gw)), max(1, int(H * gh))
-            ghost = ImageOps.fit(user_photo, (g_w, g_h), method=Image.Resampling.LANCZOS, centering=(0.5, 0.35)).convert("L").convert("RGBA")
-            r, g, b, _ = ghost.split()
-            alpha_layer = Image.new("L", (g_w, g_h), alpha_val)
-            ghost = Image.merge("RGBA", (r, g, b, alpha_layer))
+            fitted_ghost = ImageOps.fit(user_photo, (g_w, g_h), method=Image.Resampling.LANCZOS, centering=(0.5, 0.35))
+            gray_ghost = fitted_ghost.convert("L")
+            # Preserve background cutout transparency while applying translucent ghost opacity to the portrait
+            orig_alpha = fitted_ghost.getchannel("A")
+            scaled_alpha = orig_alpha.point(lambda a: int(a * (alpha_val / 255.0)))
+            ghost = Image.merge("RGBA", (gray_ghost, gray_ghost, gray_ghost, scaled_alpha))
             base_img.paste(ghost, (int(W * gx), int(H * gy)), ghost)
 
     draw = ImageDraw.Draw(base_img)
@@ -1025,13 +1170,17 @@ def render_passport_document(template_code, photo_file, field_values, line1, lin
             stroke_fill=layout['text_color']
         )
 
+    # Automatically render the bearer/holder signature on the signature line
+    holder_full_name = f"{field_values.get('given_names', '')} {field_values.get('surname', '')}".strip()
+    draw_auto_signature(base_img, layout.get('signature_box'), holder_full_name, ink_color=layout['text_color'])
+
     mx1, my1 = layout['mrz_line1']
     mx2, my2 = layout['mrz_line2']
     draw.text((int(W * mx1), int(H * my1)), line1, fill=(18, 20, 24), font=mrz_font, stroke_width=0.25, stroke_fill=(18, 20, 24))
     draw.text((int(W * mx2), int(H * my2)), line2, fill=(18, 20, 24), font=mrz_font, stroke_width=0.25, stroke_fill=(18, 20, 24))
 
     out_buf = io.BytesIO()
-    base_img.convert("RGB").save(out_buf, format="PNG", quality=98)
+    base_img.convert("RGB").save(out_buf, format="PNG", compress_level=3)
     return base64.b64encode(out_buf.getvalue()).decode('utf-8')
 
 @app.route('/api/generate-mrz', methods=['POST'])
