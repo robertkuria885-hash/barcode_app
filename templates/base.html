@@ -39,6 +39,9 @@
                     <li class="nav-item text-light me-3 d-flex align-items-center">
                         Credits: <span id="navCreditBadge" class="badge bg-success ms-1">{{ current_user.credits }}</span>
                     </li>
+                    <li class="nav-item text-light me-3 d-flex align-items-center">
+                        Passport Credits: <span id="navPassportCreditBadge" class="badge bg-warning text-dark ms-1">{{ current_user.passport_credits or 0 }}</span>
+                    </li>
                     <li class="nav-item">
                         <a class="btn btn-outline-light btn-sm mt-1" href="{{ url_for('logout') }}">Logout</a>
                     </li>
