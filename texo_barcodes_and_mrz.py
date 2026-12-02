@@ -28,6 +28,13 @@ try:
 except Exception:
     rembg_remove = None
 
+try:
+    import numpy as np
+    import cv2
+except Exception:
+    np = None
+    cv2 = None
+
 # Load environment variables
 load_dotenv()
 
@@ -229,14 +236,84 @@ def upgrade_saved_templates_once():
             pass
 
 def remove_photo_background(photo_img):
-    """Perceptual YCbCr edge flood-fill background removal that strips studio gradients cleanly."""
+    """Multi-stage portrait background removal (rembg neural matting -> OpenCV GrabCut -> multi-zone chroma/edge flood-fill)."""
     rgba = photo_img.convert("RGBA")
 
-    # Preserve existing transparency if already cut out
+    # 1. Preserve existing transparency if already cut out
     if rgba.getchannel("A").getextrema()[0] < 240:
         return rgba
 
-    work_max = 180
+    # 2. Primary neural matting via rembg (if installed in environment)
+    if rembg_remove is not None:
+        try:
+            buf = io.BytesIO()
+            rgba.save(buf, format="PNG")
+            cut_bytes = rembg_remove(buf.getvalue())
+            cut_img = Image.open(io.BytesIO(cut_bytes)).convert("RGBA")
+            alpha_ext = cut_img.getchannel("A").getextrema()
+            if alpha_ext[0] < 240 and alpha_ext[1] > 50:
+                return cut_img
+        except Exception:
+            pass
+
+    # 3. Secondary OpenCV GrabCut + skin/center foreground prior (if cv2 & numpy are available)
+    if cv2 is not None and np is not None:
+        try:
+            work_max = 320
+            scale = min(1.0, work_max / max(rgba.width, rgba.height))
+            sw = max(32, int(rgba.width * scale))
+            sh = max(32, int(rgba.height * scale))
+            rgb_small = np.array(rgba.convert("RGB").resize((sw, sh), Image.Resampling.BILINEAR))
+            bgr = cv2.cvtColor(rgb_small, cv2.COLOR_RGB2BGR)
+
+            # Initialize GrabCut trimap: definite/probable background on outer borders, probable foreground in center
+            gc_mask = np.full((sh, sw), cv2.GC_PR_BGD, dtype=np.uint8)
+            rect_x0 = max(2, int(sw * 0.14))
+            rect_y0 = max(2, int(sh * 0.04))
+            rect_x1 = min(sw - 3, int(sw * 0.86))
+            rect_y1 = sh - 1
+            gc_mask[rect_y0:rect_y1, rect_x0:rect_x1] = cv2.GC_PR_FGD
+
+            # Definite background along top-left, top-right, and upper side margins
+            gc_mask[0:max(3, int(sh * 0.04)), :] = cv2.GC_BGD
+            gc_mask[0:int(sh * 0.55), 0:max(3, int(sw * 0.08))] = cv2.GC_BGD
+            gc_mask[0:int(sh * 0.55), min(sw - 1, int(sw * 0.92)):sw] = cv2.GC_BGD
+
+            # Definite foreground core (center face & upper chest)
+            fg_x0, fg_x1 = int(sw * 0.34), int(sw * 0.66)
+            fg_y0, fg_y1 = int(sh * 0.24), int(sh * 0.88)
+            gc_mask[fg_y0:fg_y1, fg_x0:fg_x1] = cv2.GC_FGD
+
+            bgd_model = np.zeros((1, 65), np.float64)
+            fgd_model = np.zeros((1, 65), np.float64)
+            cv2.grabCut(bgr, gc_mask, None, bgd_model, fgd_model, 5, cv2.GC_INIT_WITH_MASK)
+
+            fg_bin = np.where((gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
+
+            # Keep only the largest connected component touching the lower-center portrait region
+            num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(fg_bin, connectivity=8)
+            if num_labels > 1:
+                center_patch = labels[int(sh * 0.35):int(sh * 0.90), int(sw * 0.32):int(sw * 0.68)]
+                vals, counts = np.unique(center_patch[center_patch > 0], return_counts=True)
+                if len(vals) > 0:
+                    best_lbl = vals[np.argmax(counts)]
+                    fg_bin = np.where(labels == best_lbl, 255, 0).astype(np.uint8)
+
+            # Fill interior holes (such as eyes/teeth/shirt highlights) and smooth edges
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+            fg_bin = cv2.morphologyEx(fg_bin, cv2.MORPH_CLOSE, kernel, iterations=2)
+            fg_bin = cv2.GaussianBlur(fg_bin, (5, 5), 1.2)
+
+            fg_ratio = float(np.count_nonzero(fg_bin > 128)) / float(sw * sh)
+            if 0.15 <= fg_ratio <= 0.88:
+                mask_full = Image.fromarray(fg_bin, mode="L").resize(rgba.size, Image.Resampling.BILINEAR)
+                r, g, b, _ = rgba.split()
+                return Image.merge("RGBA", (r, g, b, mask_full))
+        except Exception:
+            pass
+
+    # 4. Fallback multi-zone YCbCr flood-fill + skin-tone protection (handles two-tone walls/ceilings)
+    work_max = 220
     scale = min(1.0, work_max / max(rgba.width, rgba.height))
     sw = max(1, int(rgba.width * scale))
     sh = max(1, int(rgba.height * scale))
@@ -249,28 +326,43 @@ def remove_photo_background(photo_img):
         cr = 128.0 + 0.5 * r - 0.418688 * g - 0.081312 * b
         return y, cb, cr
 
-    # Sample top and upper-left/right borders to capture the background tone
-    border_samples = []
-    for x in range(sw):
-        border_samples.append(to_ycbcr(*px[x, 0][:3]))
-    for y in range(int(sh * 0.65)):
-        border_samples.append(to_ycbcr(*px[0, y][:3]))
-        border_samples.append(to_ycbcr(*px[sw - 1, y][:3]))
+    def is_protected_center_skin(x, y, y_v, cb_v, cr_v):
+        # Protect center face/neck skin pixels so warm cream walls never bleed into the face
+        if int(sw * 0.24) <= x <= int(sw * 0.76) and int(sh * 0.14) <= y <= int(sh * 0.82):
+            if 77.0 <= cb_v <= 127.0 and 134.0 <= cr_v <= 175.0 and y_v >= 45.0:
+                return True
+        return False
 
-    bg_y = sum(c[0] for c in border_samples) / len(border_samples)
-    bg_cb = sum(c[1] for c in border_samples) / len(border_samples)
-    bg_cr = sum(c[2] for c in border_samples) / len(border_samples)
+    # Collect independent background color references from top strip, left margin, and right margin
+    top_refs = [to_ycbcr(*px[x, y][:3]) for y in range(min(4, sh)) for x in range(0, sw, 3)]
+    left_refs = [to_ycbcr(*px[x, y][:3]) for x in range(min(5, sw)) for y in range(int(sh * 0.08), int(sh * 0.68), 3)]
+    right_refs = [to_ycbcr(*px[sw - 1 - x, y][:3]) for x in range(min(5, sw)) for y in range(int(sh * 0.08), int(sh * 0.68), 3)]
 
-    # Weight chroma (Cb, Cr) heavily so studio shadow gradients still match while skin/hair stays protected
-    def bg_dist_sq(y, cb, cr):
-        dy = (y - bg_y) * 0.55
-        dcb = (cb - bg_cb) * 2.2
-        dcr = (cr - bg_cr) * 2.2
-        return dy * dy + dcb * dcb + dcr * dcr
+    def mean_ycbcr(samples):
+        if not samples:
+            return (200.0, 128.0, 128.0)
+        n = float(len(samples))
+        return (
+            sum(s[0] for s in samples) / n,
+            sum(s[1] for s in samples) / n,
+            sum(s[2] for s in samples) / n,
+        )
 
-    # Base threshold handles smooth studio gradients from top to shoulders
-    hard_thresh = 2400.0
-    step_thresh = 520.0
+    zone_refs = [mean_ycbcr(top_refs), mean_ycbcr(left_refs), mean_ycbcr(right_refs)]
+
+    def min_zone_dist_sq(y, cb, cr):
+        best = 1e12
+        for zy, zcb, zcr in zone_refs:
+            dy = (y - zy) * 0.65
+            dcb = (cb - zcb) * 2.4
+            dcr = (cr - zcr) * 2.4
+            d = dy * dy + dcb * dcb + dcr * dcr
+            if d < best:
+                best = d
+        return best
+
+    hard_thresh = 2900.0
+    step_thresh = 620.0
 
     visited = bytearray(sw * sh)
     mask_bytes = bytearray([255] * (sw * sh))
@@ -281,15 +373,19 @@ def remove_photo_background(photo_img):
         if not visited[idx]:
             visited[idx] = 1
             y_val, cb_val, cr_val = to_ycbcr(*px[x, y][:3])
-            if bg_dist_sq(y_val, cb_val, cr_val) <= hard_thresh * 1.25:
-                mask_bytes[idx] = 0
-                queue.append((x, y, y_val, cb_val, cr_val))
+            if not is_protected_center_skin(x, y, y_val, cb_val, cr_val):
+                if min_zone_dist_sq(y_val, cb_val, cr_val) <= hard_thresh * 1.3:
+                    mask_bytes[idx] = 0
+                    queue.append((x, y, y_val, cb_val, cr_val))
 
     for x in range(sw):
         try_seed(x, 0)
-    for y in range(int(sh * 0.78)):
+        try_seed(x, min(sh - 1, int(sh * 0.12)))
+    for y in range(int(sh * 0.80)):
         try_seed(0, y)
+        try_seed(min(sw - 1, 2), y)
         try_seed(sw - 1, y)
+        try_seed(max(0, sw - 3), y)
 
     while queue:
         cx, cy, cy_v, ccb_v, ccr_v = queue.popleft()
@@ -299,13 +395,17 @@ def remove_photo_background(photo_img):
                 if not visited[nidx]:
                     visited[nidx] = 1
                     ny_v, ncb_v, ncr_v = to_ycbcr(*px[nx, ny][:3])
-                    step_d = ((ny_v - cy_v) * 0.6) ** 2 + ((ncb_v - ccb_v) * 2.0) ** 2 + ((ncr_v - ccr_v) * 2.0) ** 2
-                    if bg_dist_sq(ny_v, ncb_v, ncr_v) <= hard_thresh and step_d <= step_thresh:
+                    if is_protected_center_skin(nx, ny, ny_v, ncb_v, ncr_v):
+                        continue
+                    step_d = ((ny_v - cy_v) * 0.65) ** 2 + ((ncb_v - ccb_v) * 2.1) ** 2 + ((ncr_v - ccr_v) * 2.1) ** 2
+                    if min_zone_dist_sq(ny_v, ncb_v, ncr_v) <= hard_thresh and step_d <= step_thresh:
                         mask_bytes[nidx] = 0
                         queue.append((nx, ny, ny_v, ncb_v, ncr_v))
 
     mask_small = Image.frombytes("L", (sw, sh), bytes(mask_bytes))
-    mask_full = mask_small.resize(rgba.size, Image.Resampling.BILINEAR).filter(ImageFilter.GaussianBlur(radius=1.2))
+    # Close tiny pinholes inside hair/clothing and smooth edge anti-aliasing
+    mask_small = mask_small.filter(ImageFilter.MaxFilter(3)).filter(ImageFilter.MinFilter(3))
+    mask_full = mask_small.resize(rgba.size, Image.Resampling.BILINEAR).filter(ImageFilter.GaussianBlur(radius=1.3))
     r, g, b, _ = rgba.split()
     return Image.merge("RGBA", (r, g, b, mask_full))
 
