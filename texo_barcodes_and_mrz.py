@@ -20,7 +20,7 @@ from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from flask_talisman import Talisman
 import qrcode
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageEnhance, ImageFilter
 
 # Load environment variables
 load_dotenv()
@@ -111,7 +111,7 @@ STATE_IINS = {
 
 CANADA_PROVINCE_IINS = {
     'Ontario': '636012', 'Quebec': '604428', 'British Columbia': '636028',
-    'Alberta': '604432', 'Manitoba': '604434', 'Saskatchewan': '636044',
+    'Alberta': '604432', 'Manitoba': '604434', 'Saskatchewan': '604434',
     'Nova Scotia': '636013', 'New Brunswick': '636017', 'Newfoundland and Labrador': '636016',
     'Prince Edward Island': '604426', 'Northwest Territories': '604434',
     'Nunavut': '604433', 'Yukon': '604429'
@@ -170,6 +170,34 @@ PASSPORT_LAYOUTS = {
     }
 }
 
+# --- TEMPLATE CLARITY ENHANCEMENT HELPER (Option 1 + Option 2 Combined) ---
+def enhance_passport_template_image(img):
+    """Upscales low-resolution templates 2x via Lanczos and sharpens contrast/details."""
+    if img.width < 1200:
+        img = img.resize((img.width * 2, img.height * 2), Image.Resampling.LANCZOS)
+    r, g, b, a = img.split()
+    rgb = Image.merge("RGB", (r, g, b))
+    rgb = ImageEnhance.Contrast(rgb).enhance(1.18)
+    rgb = ImageEnhance.Color(rgb).enhance(1.10)
+    rgb = rgb.filter(ImageFilter.UnsharpMask(radius=1.5, percent=140, threshold=2))
+    r2, g2, b2 = rgb.split()
+    return Image.merge("RGBA", (r2, g2, b2, a))
+
+def upgrade_saved_templates_once():
+    """One-time upgrade of saved template PNGs on startup if still low-resolution."""
+    templates_dir = os.path.join(basedir, 'static', 'templates')
+    for layout in PASSPORT_LAYOUTS.values():
+        path = os.path.join(templates_dir, layout['bg_file'])
+        if not os.path.exists(path):
+            continue
+        try:
+            with Image.open(path) as raw_img:
+                if raw_img.width < 1200:
+                    upgraded = enhance_passport_template_image(raw_img.convert("RGBA"))
+                    upgraded.save(path, format="PNG", optimize=True)
+        except Exception:
+            pass
+
 # --- DATABASE MODELS ---
 class User(UserMixin, db.Model):
     id = db.Column(db.Integer, primary_key=True)
@@ -223,6 +251,8 @@ with app.app_context():
         )
         db.session.add(admin_user)
         db.session.commit()
+
+    upgrade_saved_templates_once()
 
 @login_manager.user_loader
 def load_user(user_id):
@@ -866,6 +896,7 @@ def render_passport_document(template_code, photo_file, field_values, line1, lin
         raise FileNotFoundError(f"Template background missing: static/templates/{layout['bg_file']}")
 
     base_img = Image.open(bg_path).convert("RGBA")
+    base_img = enhance_passport_template_image(base_img)
     W, H = base_img.size
 
     if photo_file and photo_file.filename:
@@ -914,12 +945,21 @@ def render_passport_document(template_code, photo_file, field_values, line1, lin
         mrz_font_size -= 1
         mrz_font = load_font(ocrb_path, mrz_font_size)
 
-    # Calculate max allowed width for each text field to prevent overlap or right-edge overflow
+    # Calculate max allowed width and height for each text field so no word ever overlaps another
     fields_coords = layout['fields']
     right_margin_x = int(W * layout.get('row_right_bound', 0.88))
 
+    # Determine minimum vertical spacing between rows to cap font height
+    sorted_ys = sorted({round(fy, 4) for _, fy in fields_coords.values()})
+    min_row_gap_px = H
+    for idx in range(len(sorted_ys) - 1):
+        gap = int(H * (sorted_ys[idx + 1] - sorted_ys[idx]))
+        if gap > 4:
+            min_row_gap_px = min(min_row_gap_px, gap)
+    max_row_text_height = max(10, int(min_row_gap_px * 0.56))
+
     for key, (fx, fy) in fields_coords.items():
-        val = field_values.get(key, '')
+        val = " ".join(str(field_values.get(key, '')).split())
         if not val:
             continue
 
@@ -930,12 +970,12 @@ def render_passport_document(template_code, photo_file, field_values, line1, lin
         next_x = right_margin_x
         for other_key, (ofx, ofy) in fields_coords.items():
             if other_key != key and abs(ofy - fy) < 0.02 and ofx > fx:
-                candidate_x = int(W * ofx) - int(W * 0.012)
+                candidate_x = int(W * ofx) - int(W * 0.018)
                 if candidate_x < next_x:
                     next_x = candidate_x
 
         max_field_width = max(20, next_x - start_x)
-        cur_font_size = base_field_font_size
+        cur_font_size = min(base_field_font_size, max_row_text_height)
         cur_font = load_font(sans_path, cur_font_size)
 
         while cur_font_size > 8:
@@ -944,6 +984,13 @@ def render_passport_document(template_code, photo_file, field_values, line1, lin
                 break
             cur_font_size -= 1
             cur_font = load_font(sans_path, cur_font_size)
+
+        # Final hard safety clamp if an unusually long string still exceeds max_field_width at min font size
+        while len(val) > 1:
+            text_w = draw.textlength(val, font=cur_font) if hasattr(draw, 'textlength') else cur_font.getbbox(val)[2]
+            if text_w <= max_field_width:
+                break
+            val = val[:-1]
 
         draw.text(
             (start_x, start_y),
