@@ -18,9 +18,11 @@
         <tr>
           <th scope="col">ID</th>
           <th scope="col">Username</th>
-          <th scope="col">Credits</th>
+          <th scope="col">MRZ/Barcode Credits</th>
+          <th scope="col">Passport Layout Credits</th>
           <th scope="col">Role</th>
-          <th scope="col">Set Credits</th>
+          <th scope="col">Set MRZ/Barcode Credits</th>
+          <th scope="col">Set Passport Credits</th>
           <th scope="col">Reset Password</th>
         </tr>
       </thead>
@@ -30,6 +32,7 @@
           <td>{{ user.id }}</td>
           <td>{{ user.username }}</td>
           <td>{{ user.credits }}</td>
+          <td>{{ user.passport_credits or 0 }}</td>
           <td>{% if user.is_admin %}<span class="badge text-bg-warning">Admin</span>{% else %}<span class="text-secondary">User</span>{% endif %}</td>
           <td>
             <form method="post" action="{{ url_for('admin_dashboard') }}" class="d-flex gap-2" style="max-width: 190px;">
@@ -37,6 +40,14 @@
               <input type="hidden" name="user_id" value="{{ user.id }}">
               <input type="number" name="credits" min="0" value="{{ user.credits }}" class="form-control form-control-sm bg-dark text-light border-secondary" required>
               <button type="submit" class="btn btn-sm btn-outline-warning">Save</button>
+            </form>
+          </td>
+          <td>
+            <form method="post" action="{{ url_for('admin_dashboard') }}" class="d-flex gap-2" style="max-width: 190px;">
+              <input type="hidden" name="action" value="update_passport_credits">
+              <input type="hidden" name="user_id" value="{{ user.id }}">
+              <input type="number" name="passport_credits" min="0" value="{{ user.passport_credits or 0 }}" class="form-control form-control-sm bg-dark text-light border-secondary" required>
+              <button type="submit" class="btn btn-sm btn-outline-info">Save</button>
             </form>
           </td>
           <td>
@@ -49,7 +60,7 @@
           </td>
         </tr>
         {% else %}
-        <tr><td class="text-secondary py-4 text-center" colspan="6">No registered users.</td></tr>
+        <tr><td class="text-secondary py-4 text-center" colspan="8">No registered users.</td></tr>
         {% endfor %}
       </tbody>
     </table>
@@ -67,6 +78,7 @@
           <th scope="col">ID</th>
           <th scope="col">User</th>
           <th scope="col">Method</th>
+          <th scope="col">Credit Type</th>
           <th scope="col">Credits</th>
           <th scope="col">Status</th>
           <th scope="col">Date (UTC)</th>
@@ -93,13 +105,20 @@
               <span class="badge text-bg-info">USDT (TRC20)</span>
             {% endif %}
           </td>
+          <td>
+            {% if transaction.credit_type == 'passport' %}
+              <span class="badge text-bg-warning">Passport Layout</span>
+            {% else %}
+              <span class="badge text-bg-secondary">MRZ / Barcode</span>
+            {% endif %}
+          </td>
           <td>{{ transaction.amount|int }}</td>
           <td><span class="badge text-bg-success">Completed</span></td>
           <td>{{ transaction.timestamp.strftime('%Y-%m-%d %H:%M') if transaction.timestamp else '&mdash;'|safe }}</td>
           <td class="text-break small">{{ transaction.receipt_number or '&mdash;'|safe }}</td>
         </tr>
         {% else %}
-        <tr><td class="text-secondary py-4 text-center" colspan="7">No transactions recorded.</td></tr>
+        <tr><td class="text-secondary py-4 text-center" colspan="8">No transactions recorded.</td></tr>
         {% endfor %}
       </tbody>
     </table>
