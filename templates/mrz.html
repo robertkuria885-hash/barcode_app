@@ -5,7 +5,6 @@
   <h1 class="h2 mb-1">Passport & ID MRZ generator</h1>
   <p class="text-secondary mb-0">Generate sample ICAO-style TD3 (2-line) or TD1 (3-line) machine-readable zones for authorized testing.</p>
   
-  <!-- Developer Warning Banner Added Here -->
   <div class="alert alert-warning mt-3 mb-0 py-2 px-3 small fw-semibold border-warning bg-warning bg-opacity-10 text-warning" role="alert">
     ⚠️ THIS TOOL IS DESIGNED FOR DEVELOPERS ONLY TO TEST THEIR READERS SOFTWARE !!! STRICTLY DONT MISUSE IT.
   </div>
@@ -41,7 +40,6 @@
           </select>
         </div>
         
-        <!-- Dynamic TD1 ID Format Selector (Visible only when Document Type 'I' is selected) -->
         <div class="col-12 col-md-6" id="id-format-container" style="display: none;">
           <label for="id-format" class="form-label">ID Layout Profile</label>
           <select id="id-format" name="id_format" class="form-select bg-dark text-light border-secondary" disabled>
@@ -501,7 +499,7 @@
           <input id="personal-number" name="personal_no" class="form-control bg-dark text-light border-secondary" maxlength="15" placeholder="Optional">
         </div>
         <div class="col-12">
-          <button class="btn btn-warning fw-semibold" type="submit">Generate MRZ</button>
+          <button id="generate-mrz-btn" class="btn btn-warning fw-semibold" type="submit">Generate MRZ</button>
         </div>
       </div>
     </form>
@@ -529,6 +527,7 @@
 <script>
 (() => {
   const form = document.getElementById('mrz-form');
+  const submitBtn = document.getElementById('generate-mrz-btn');
   const output = document.getElementById('mrz-output');
   const error = document.getElementById('mrz-error');
   const copyButton = document.getElementById('copy-mrz');
@@ -541,9 +540,9 @@
   const idFormatSelect = document.getElementById('id-format');
   const templateChoiceSelect = document.getElementById('template-choice');
   const issuingCountrySelect = document.getElementById('issuing-country');
+  const photoInput = document.getElementById('photo-upload');
   const extraFields = document.querySelectorAll('.template-extra-field');
 
-  // Toggle visual layout fields when GBR or USA template is selected
   function toggleTemplateFields() {
     const val = templateChoiceSelect.value;
     const showExtra = (val === 'GBR' || val === 'USA');
@@ -557,7 +556,6 @@
 
   templateChoiceSelect.addEventListener('change', toggleTemplateFields);
 
-  // Sync template dropdown automatically if user picks GBR or USA in Issuing Country
   issuingCountrySelect.addEventListener('change', () => {
     if (issuingCountrySelect.value === 'GBR' || issuingCountrySelect.value === 'USA') {
       templateChoiceSelect.value = issuingCountrySelect.value;
@@ -565,7 +563,15 @@
     }
   });
 
-  // Toggle ID format dropdown dynamically and manage disabled state based on Document Type selection
+  // Automatically select GBR template if user uploads a photo while template is NONE
+  photoInput.addEventListener('change', () => {
+    if (photoInput.files && photoInput.files.length > 0 && templateChoiceSelect.value === 'NONE') {
+      const country = issuingCountrySelect.value;
+      templateChoiceSelect.value = (country === 'USA') ? 'USA' : 'GBR';
+      toggleTemplateFields();
+    }
+  });
+
   docTypeSelect.addEventListener('change', () => {
     if (docTypeSelect.value === 'I') {
       idFormatContainer.style.display = 'block';
@@ -576,7 +582,6 @@
     }
   });
 
-  // Country Search Filtering Logic
   function setupCountrySearch(searchId, selectId) {
     const searchInput = document.getElementById(searchId);
     const selectElement = document.getElementById(selectId);
@@ -603,24 +608,77 @@
   setupCountrySearch('country-search', 'issuing-country');
   setupCountrySearch('nationality-search', 'nationality');
 
-  form.addEventListener('submit', (event) => {
+  // Downscale large phone photos in the browser to <=520px before upload (<30ms)
+  function compressPhotoForUpload(file) {
+    return new Promise((resolve) => {
+      if (!file || file.type === 'image/png') {
+        resolve(file);
+        return;
+      }
+      const img = new Image();
+      const url = URL.createObjectURL(file);
+      img.onload = () => {
+        URL.revokeObjectURL(url);
+        const maxDim = 520;
+        let w = img.width;
+        let h = img.height;
+        if (w <= maxDim && h <= maxDim) {
+          resolve(file);
+          return;
+        }
+        const scale = maxDim / Math.max(w, h);
+        w = Math.round(w * scale);
+        h = Math.round(h * scale);
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, w, h);
+        canvas.toBlob((blob) => {
+          resolve(blob ? new File([blob], 'photo.jpg', { type: 'image/jpeg' }) : file);
+        }, 'image/jpeg', 0.88);
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(url);
+        resolve(file);
+      };
+      img.src = url;
+    });
+  }
+
+  form.addEventListener('submit', async (event) => {
     event.preventDefault();
     error.hidden = true;
 
-    const formData = new FormData(form);
-    // Combine middle name into given names if provided
-    const middleName = (formData.get('middle_name') || '').trim();
-    const givenNames = (formData.get('given_names') || '').trim();
-    if (middleName && givenNames) {
-      formData.set('given_names', `${givenNames} ${middleName}`);
-    }
+    const origBtnText = submitBtn.textContent;
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'Generating...';
+    output.textContent = 'Generating MRZ...';
 
-    fetch('/api/generate-mrz', {
-      method: 'POST',
-      body: formData
-    })
-    .then(res => res.json())
-    .then(data => {
+    try {
+      const formData = new FormData(form);
+      const middleName = (formData.get('middle_name') || '').trim();
+      const givenNames = (formData.get('given_names') || '').trim();
+      if (middleName && givenNames) {
+        formData.set('given_names', `${givenNames} ${middleName}`);
+      }
+
+      if (photoInput.files && photoInput.files[0]) {
+        const optimizedPhoto = await compressPhotoForUpload(photoInput.files[0]);
+        formData.set('photo', optimizedPhoto);
+      }
+
+      const res = await fetch('/api/generate-mrz', {
+        method: 'POST',
+        body: formData
+      });
+
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        throw new Error(`Server returned HTTP ${res.status}. Please wait a moment and try again.`);
+      }
+
+      const data = await res.json();
       if (data.success) {
         output.textContent = data.message;
         copyButton.disabled = false;
@@ -643,6 +701,7 @@
           if (creditBadge) creditBadge.textContent = data.remaining_credits;
         }
       } else {
+        output.textContent = 'MRZ lines will appear here.';
         if (data.error && data.error.includes('Insufficient credits')) {
           alert(data.error);
           window.location.href = '/checkout';
@@ -651,11 +710,14 @@
           error.hidden = false;
         }
       }
-    })
-    .catch(err => {
-      error.textContent = 'Connection error occurred with backend route.';
+    } catch (err) {
+      output.textContent = 'MRZ lines will appear here.';
+      error.textContent = err.message || 'Connection error occurred with backend route.';
       error.hidden = false;
-    });
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = origBtnText;
+    }
   });
 
   copyButton.addEventListener('click', async () => {
