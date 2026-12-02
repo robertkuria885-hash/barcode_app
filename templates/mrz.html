@@ -728,11 +728,11 @@
     let head = 0, tail = 0;
 
     const isProtected = (x, y) => {
-      const nx = (x / w - 0.5) / 0.24;
-      const ny = (y / h - 0.50) / 0.34;
+      const nx = (x / w - 0.5) / 0.29;
+      const ny = (y / h - 0.48) / 0.36;
       if (nx * nx + ny * ny <= 1.0) return true;
-      const sx = (x / w - 0.5) / 0.36;
-      const sy = (y / h - 0.88) / 0.18;
+      const sx = (x / w - 0.5) / 0.42;
+      const sy = (y / h - 0.88) / 0.20;
       return (sx * sx + sy * sy <= 1.0);
     };
 
@@ -751,7 +751,7 @@
       if (visited[idx] || isProtected(x, y)) return;
       visited[idx] = 1;
       const p = idx * 4;
-      if (minRefDistSq(d[p], d[p + 1], d[p + 2]) <= 3400) {
+      if (minRefDistSq(d[p], d[p + 1], d[p + 2]) <= 2200) {
         isBg[idx] = 1;
         qx[tail] = x; qy[tail] = y; tail++;
       }
@@ -777,7 +777,7 @@
         const np = nidx * 4;
         const nr = d[np], ng = d[np + 1], nb = d[np + 2];
         const stepSq = (nr - cr) ** 2 + (ng - cg) ** 2 + (nb - cb) ** 2;
-        if (stepSq <= 750 && minRefDistSq(nr, ng, nb) <= 3800) {
+        if (stepSq <= 450 && minRefDistSq(nr, ng, nb) <= 2500) {
           isBg[nidx] = 1;
           qx[tail] = nx; qy[tail] = ny; tail++;
         }
