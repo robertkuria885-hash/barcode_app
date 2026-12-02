@@ -584,29 +584,18 @@ class ActiveCheckoutSession(db.Model):
 # --- AUTOMATIC TABLE CREATION & RAM PRE-WARMING ON STARTUP ---
 with app.app_context():
     db.create_all()
-    try:
-        db.session.execute(db.text('ALTER TABLE active_checkout_session ADD COLUMN temp_session_id VARCHAR(100);'))
-        db.session.commit()
-    except Exception:
-        db.session.rollback()
-        
-    try:
-        db.session.execute(db.text('ALTER TABLE transaction_history ADD COLUMN temp_session_id VARCHAR(100);'))
-        db.session.commit()
-    except Exception:
-        db.session.rollback()
-
-    try:
-        db.session.execute(db.text('ALTER TABLE user ADD COLUMN passport_credits INTEGER DEFAULT 0;'))
-        db.session.commit()
-    except Exception:
-        db.session.rollback()
-
-    try:
-        db.session.execute(db.text("ALTER TABLE transaction_history ADD COLUMN credit_type VARCHAR(30) DEFAULT 'standard';"))
-        db.session.commit()
-    except Exception:
-        db.session.rollback()
+    migrations = [
+        'ALTER TABLE active_checkout_session ADD COLUMN IF NOT EXISTS temp_session_id VARCHAR(100);',
+        'ALTER TABLE transaction_history ADD COLUMN IF NOT EXISTS temp_session_id VARCHAR(100);',
+        'ALTER TABLE "user" ADD COLUMN IF NOT EXISTS passport_credits INTEGER DEFAULT 0;',
+        "ALTER TABLE transaction_history ADD COLUMN IF NOT EXISTS credit_type VARCHAR(30) DEFAULT 'standard';",
+    ]
+    for sql in migrations:
+        try:
+            db.session.execute(db.text(sql))
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
 
     admin_user = User.query.filter_by(username='admin').first()
     if admin_user:
