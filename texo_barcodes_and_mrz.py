@@ -98,7 +98,9 @@ USDT_TRC20_CONTRACT = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"
 PAYSTACK_PUBLIC_KEY = os.getenv('PAYSTACK_PUBLIC_KEY', 'pk_live_53edf3c8260d346d8551d0a307f59d485ab1f961')
 PAYSTACK_SECRET_KEY = os.getenv('PAYSTACK_SECRET_KEY', '').strip()
 PAYSTACK_WEBHOOK_SECRET = os.getenv('PAYSTACK_WEBHOOK_SECRET', '').strip()
-KES_PER_CREDIT = float(os.getenv('KES_PER_CREDIT', '130'))
+KES_PER_CREDIT = float(os.getenv('KES_PER_CREDIT', '100'))
+KES_PER_PASSPORT_CREDIT = float(os.getenv('KES_PER_PASSPORT_CREDIT', '500'))
+USDT_PER_PASSPORT_CREDIT = float(os.getenv('USDT_PER_PASSPORT_CREDIT', '5'))
 
 STATE_IINS = {
     'AL': '636033', 'AK': '636059', 'AZ': '636026', 'AR': '636021',
@@ -560,6 +562,7 @@ class User(UserMixin, db.Model):
     username = db.Column(db.String(150), unique=True, nullable=False)
     password = db.Column(db.String(255), nullable=False)
     credits = db.Column(db.Integer, default=0)
+    passport_credits = db.Column(db.Integer, default=0)
     is_admin = db.Column(db.Boolean, default=False)
 
 class TransactionHistory(db.Model):
@@ -567,6 +570,7 @@ class TransactionHistory(db.Model):
     receipt_number = db.Column(db.String(100), unique=True, nullable=False)
     user_id = db.Column(db.Integer, nullable=True)  # Nullable to capture pre-signup payments
     temp_session_id = db.Column(db.String(100), nullable=True)
+    credit_type = db.Column(db.String(30), default='standard')  # 'standard' (MRZ/Barcode) or 'passport'
     amount = db.Column(db.Float, nullable=False)
     timestamp = db.Column(db.DateTime, default=datetime.utcnow)
 
@@ -592,17 +596,31 @@ with app.app_context():
     except Exception:
         db.session.rollback()
 
+    try:
+        db.session.execute(db.text('ALTER TABLE user ADD COLUMN passport_credits INTEGER DEFAULT 0;'))
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+
+    try:
+        db.session.execute(db.text("ALTER TABLE transaction_history ADD COLUMN credit_type VARCHAR(30) DEFAULT 'standard';"))
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+
     admin_user = User.query.filter_by(username='admin').first()
     if admin_user:
         admin_user.password = generate_password_hash('JuneJune2020@', method='scrypt')
         admin_user.credits = 999
+        admin_user.passport_credits = 999
         admin_user.is_admin = True
         db.session.commit()
     else:
         admin_user = User(
             username='admin', 
             password=generate_password_hash('JuneJune2020@', method='scrypt'), 
-            credits=999, 
+            credits=999,
+            passport_credits=999,
             is_admin=True
         )
         db.session.add(admin_user)
@@ -630,6 +648,12 @@ def sanitize_username(val):
     if not val:
         return ""
     return re.sub(r'[^a-zA-Z0-9\._\-@]', '', str(val).strip()).lower()
+
+def normalize_credit_type(raw_type):
+    val = str(raw_type or '').strip().lower()
+    if val in ('passport', 'passport_layout', 'layout'):
+        return 'passport'
+    return 'standard'
 
 # --- HELPER: BASE58 TO HEX CONVERSION FOR STRICT WALLET VERIFICATION ---
 def base58_to_hex(address):
@@ -742,6 +766,9 @@ def finalize_paystack_credit_grant(reference):
             return False, "Invalid transaction currency."
 
         metadata = tx_data.get('metadata') or {}
+        credit_type = normalize_credit_type(metadata.get('credit_type', 'standard'))
+        unit_price_kes = KES_PER_PASSPORT_CREDIT if credit_type == 'passport' else KES_PER_CREDIT
+
         try:
             credits_to_add = int(metadata.get('credits', 0))
             expected_subunits = int(metadata.get('expected_amount_subunits', 0))
@@ -751,7 +778,7 @@ def finalize_paystack_credit_grant(reference):
         if credits_to_add < 1 or credits_to_add > 1000:
             return False, "Invalid credit quantity."
 
-        min_required_subunits = max(expected_subunits, int(round(credits_to_add * KES_PER_CREDIT * 100)))
+        min_required_subunits = max(expected_subunits, int(round(credits_to_add * unit_price_kes * 100)))
         paid_subunits = int(tx_data.get('amount', 0))
         if paid_subunits < min_required_subunits:
             return False, "Paid amount is less than required credit cost."
@@ -770,18 +797,26 @@ def finalize_paystack_credit_grant(reference):
             receipt_number=reference,
             user_id=user_id_val,
             temp_session_id=None if user_id_val else temp_id_val,
+            credit_type=credit_type,
             amount=float(credits_to_add)
         )
         db.session.add(new_tx)
 
         if user_id_val is not None:
-            User.query.filter_by(id=user_id_val).update(
-                {"credits": User.credits + credits_to_add},
-                synchronize_session=False
-            )
+            if credit_type == 'passport':
+                User.query.filter_by(id=user_id_val).update(
+                    {"passport_credits": User.passport_credits + credits_to_add},
+                    synchronize_session=False
+                )
+            else:
+                User.query.filter_by(id=user_id_val).update(
+                    {"credits": User.credits + credits_to_add},
+                    synchronize_session=False
+                )
 
         db.session.commit()
-        return True, f"Successfully credited {credits_to_add} credit(s)."
+        label = "Passport Layout" if credit_type == 'passport' else "MRZ/Barcode"
+        return True, f"Successfully credited {credits_to_add} {label} credit(s)."
     except Exception as err:
         db.session.rollback()
         if TransactionHistory.query.filter_by(receipt_number=reference).first():
@@ -808,7 +843,10 @@ def login():
                     pending_txs = TransactionHistory.query.filter_by(temp_session_id=temp_id, user_id=None).all()
                     for tx in pending_txs:
                         tx.user_id = user.id
-                        user.credits += int(tx.amount)
+                        if normalize_credit_type(tx.credit_type) == 'passport':
+                            user.passport_credits = (user.passport_credits or 0) + int(tx.amount)
+                        else:
+                            user.credits = (user.credits or 0) + int(tx.amount)
                     db.session.commit()
             except Exception:
                 db.session.rollback()
@@ -834,7 +872,7 @@ def register():
         
         try:
             hashed_password = generate_password_hash(password, method='scrypt')
-            new_user = User(username=username, password=hashed_password, credits=0)
+            new_user = User(username=username, password=hashed_password, credits=0, passport_credits=0)
             db.session.add(new_user)
             db.session.commit()
             
@@ -843,7 +881,10 @@ def register():
                 pending_txs = TransactionHistory.query.filter_by(temp_session_id=temp_id, user_id=None).all()
                 for tx in pending_txs:
                     tx.user_id = new_user.id
-                    new_user.credits += int(tx.amount)
+                    if normalize_credit_type(tx.credit_type) == 'passport':
+                        new_user.passport_credits += int(tx.amount)
+                    else:
+                        new_user.credits += int(tx.amount)
                 db.session.commit()
             
             session.permanent = True
@@ -931,7 +972,9 @@ def checkout_page():
         qr_base64=qr_base64,
         remaining_seconds=remaining_seconds,
         paystack_public_key=PAYSTACK_PUBLIC_KEY,
-        kes_per_credit=KES_PER_CREDIT
+        kes_per_credit=KES_PER_CREDIT,
+        kes_per_passport_credit=KES_PER_PASSPORT_CREDIT,
+        usdt_per_passport_credit=USDT_PER_PASSPORT_CREDIT
     )
 
 @app.route('/admin', methods=['GET', 'POST'])
@@ -952,10 +995,24 @@ def admin_dashboard():
 
         if action == 'update_credits':
             new_credits = request.form.get('credits', type=int)
+            new_passport_credits = request.form.get('passport_credits', type=int)
+            updated_parts = []
             if new_credits is not None and new_credits >= 0:
                 target_user.credits = new_credits
+                updated_parts.append(f"MRZ/Barcode credits to {new_credits}")
+            if new_passport_credits is not None and new_passport_credits >= 0:
+                target_user.passport_credits = new_passport_credits
+                updated_parts.append(f"Passport Layout credits to {new_passport_credits}")
+            if updated_parts:
                 db.session.commit()
-                flash(f'Updated credits for {target_user.username} to {new_credits}.', 'success')
+                flash(f"Updated {' and '.join(updated_parts)} for {target_user.username}.", 'success')
+
+        elif action == 'update_passport_credits':
+            new_passport_credits = request.form.get('passport_credits', type=int)
+            if new_passport_credits is not None and new_passport_credits >= 0:
+                target_user.passport_credits = new_passport_credits
+                db.session.commit()
+                flash(f'Updated Passport Layout credits for {target_user.username} to {new_passport_credits}.', 'success')
 
         elif action == 'reset_password':
             new_pwd = request.form.get('new_password', '').strip()
@@ -1206,7 +1263,8 @@ def api_generate_barcode():
             'success': True, 
             'message': message_payload,
             'image_base64': encoded_image,
-            'remaining_credits': db_user.credits
+            'remaining_credits': db_user.credits,
+            'remaining_passport_credits': db_user.passport_credits or 0
         })
     except Exception as e:
         db.session.rollback()
@@ -1367,8 +1425,16 @@ def render_passport_document(template_code, photo_file, field_values, line1, lin
 @limiter.limit("10 per minute")
 def api_generate_mrz():
     db_user = db.session.get(User, current_user.id)
-    if not db_user.is_admin and db_user.credits < 1:
-        return jsonify({'error': 'Insufficient credits! Please top up via USDT or M-Pesa.'}), 403
+    raw_template_choice = sanitize_input(request.form.get('template_choice', 'NONE')).upper()
+    is_passport_layout = raw_template_choice in PASSPORT_LAYOUTS
+
+    if not db_user.is_admin:
+        if is_passport_layout:
+            if (db_user.passport_credits or 0) < 1:
+                return jsonify({'error': 'Insufficient credits! Please top up Passport Layout credits (KES 500) via USDT or M-Pesa.'}), 403
+        else:
+            if (db_user.credits or 0) < 1:
+                return jsonify({'error': 'Insufficient credits! Please top up via USDT or M-Pesa.'}), 403
     try:
         form_data = request.form
         doc_type = sanitize_input(form_data.get('document_type', 'P')).upper()[:1] or 'P'
@@ -1446,13 +1512,22 @@ def api_generate_mrz():
 
         if not db_user.is_admin:
             try:
-                rows_updated = User.query.filter_by(id=db_user.id).filter(User.credits >= 1).update(
-                    {"credits": User.credits - 1}, synchronize_session=False
-                )
-                db.session.commit()
-                if rows_updated == 0:
-                    db.session.rollback()
-                    return jsonify({'error': 'Insufficient credits! Please top up via USDT or M-Pesa.'}), 403
+                if is_passport_layout:
+                    rows_updated = User.query.filter_by(id=db_user.id).filter(User.passport_credits >= 1).update(
+                        {"passport_credits": User.passport_credits - 1}, synchronize_session=False
+                    )
+                    db.session.commit()
+                    if rows_updated == 0:
+                        db.session.rollback()
+                        return jsonify({'error': 'Insufficient credits! Please top up Passport Layout credits (KES 500) via USDT or M-Pesa.'}), 403
+                else:
+                    rows_updated = User.query.filter_by(id=db_user.id).filter(User.credits >= 1).update(
+                        {"credits": User.credits - 1}, synchronize_session=False
+                    )
+                    db.session.commit()
+                    if rows_updated == 0:
+                        db.session.rollback()
+                        return jsonify({'error': 'Insufficient credits! Please top up via USDT or M-Pesa.'}), 403
                 db.session.refresh(db_user)
             except Exception as db_err:
                 db.session.rollback()
@@ -1464,7 +1539,8 @@ def api_generate_mrz():
             'line1': line1,
             'line2': line2,
             'image_base64': rendered_image_b64,
-            'remaining_credits': db_user.credits
+            'remaining_credits': db_user.credits,
+            'remaining_passport_credits': db_user.passport_credits or 0
         })
     except Exception as e:
         db.session.rollback()
@@ -1475,6 +1551,7 @@ def api_generate_mrz():
 def verify_usdt_topup():
     data = request.get_json() or {}
     txid = sanitize_input(data.get('txid', '')).strip()
+    credit_type = normalize_credit_type(data.get('credit_type', 'standard'))
     try:
         credits_to_add = int(data.get('credits', 1))
     except (ValueError, TypeError):
@@ -1482,6 +1559,8 @@ def verify_usdt_topup():
     
     if not txid:
         return jsonify({'error': 'Transaction hash (TXID) is required'}), 400
+
+    required_usdt = float(credits_to_add) * (USDT_PER_PASSPORT_CREDIT if credit_type == 'passport' else 1.0)
 
     try:
         existing_tx = TransactionHistory.query.filter_by(receipt_number=txid).first()
@@ -1541,7 +1620,7 @@ def verify_usdt_topup():
                 transferred_amount_units = int(amount_hex, 16)
                 transferred_usdt = transferred_amount_units / (10 ** 6)
                 
-                if target_wallet_hex and recipient_hex == target_wallet_hex and transferred_usdt >= float(credits_to_add):
+                if target_wallet_hex and recipient_hex == target_wallet_hex and transferred_usdt >= required_usdt:
                     is_valid_transfer = True
 
         if not is_valid_transfer:
@@ -1555,25 +1634,33 @@ def verify_usdt_topup():
                 receipt_number=txid,
                 user_id=user_id_val,
                 temp_session_id=temp_id_val,
+                credit_type=credit_type,
                 amount=float(credits_to_add)
             )
             db.session.add(new_tx)
 
             if current_user.is_authenticated:
                 db_user = db.session.get(User, current_user.id)
-                db_user.credits += credits_to_add
+                if credit_type == 'passport':
+                    db_user.passport_credits = (db_user.passport_credits or 0) + credits_to_add
+                else:
+                    db_user.credits = (db_user.credits or 0) + credits_to_add
 
             db.session.commit()
         except Exception as commit_err:
             db.session.rollback()
             return jsonify({'error': f'Failed to record transaction: {str(commit_err)}'}), 500
 
-        current_credits = current_user.credits if current_user.is_authenticated else credits_to_add
+        current_credits = current_user.credits if current_user.is_authenticated else (credits_to_add if credit_type == 'standard' else 0)
+        current_passport_credits = (current_user.passport_credits or 0) if current_user.is_authenticated else (credits_to_add if credit_type == 'passport' else 0)
+        label = "Passport Layout" if credit_type == 'passport' else "MRZ/Barcode"
 
         return jsonify({
             'success': True,
-            'message': f'Successfully verified! {credits_to_add} credit(s) added.',
-            'new_credits': current_credits
+            'message': f'Successfully verified! {credits_to_add} {label} credit(s) added.',
+            'credit_type': credit_type,
+            'new_credits': current_credits,
+            'new_passport_credits': current_passport_credits
         })
     except Exception as e:
         db.session.rollback()
@@ -1590,6 +1677,9 @@ def api_paystack_stk_push():
     phone_normalized = normalize_kenyan_phone(data.get('phone'))
     if not phone_normalized:
         return jsonify({'error': 'Please enter a valid Kenyan M-Pesa number (e.g., 0712345678 or +254712345678).'}), 400
+
+    credit_type = normalize_credit_type(data.get('credit_type', 'standard'))
+    unit_price_kes = KES_PER_PASSPORT_CREDIT if credit_type == 'passport' else KES_PER_CREDIT
 
     try:
         credits_to_add = int(data.get('credits', 1))
@@ -1615,7 +1705,7 @@ def api_paystack_stk_push():
         slug = f"user{user_id_val}" if user_id_val else f"guest{str(temp_id_val)[:8]}"
         customer_email = f"{slug}@texoapp.com"
 
-    kes_amount = round(credits_to_add * KES_PER_CREDIT, 2)
+    kes_amount = round(credits_to_add * unit_price_kes, 2)
     if kes_amount > 150000:
         return jsonify({'error': 'Amount exceeds M-Pesa single transaction limit of KES 150,000.'}), 400
 
@@ -1634,6 +1724,7 @@ def api_paystack_stk_push():
         "metadata": {
             "user_id": user_id_val,
             "temp_session_id": temp_id_val,
+            "credit_type": credit_type,
             "credits": credits_to_add,
             "expected_amount_subunits": amount_subunits,
             "phone": phone_normalized
@@ -1663,7 +1754,8 @@ def api_paystack_stk_push():
             'status': charge_data.get('status', 'pay_offline'),
             'display_text': charge_data.get('display_text', 'STK Push sent! Enter your M-Pesa PIN on your phone to complete payment.'),
             'kes_amount': kes_amount,
-            'credits': credits_to_add
+            'credits': credits_to_add,
+            'credit_type': credit_type
         })
     except requests.RequestException:
         return jsonify({'error': 'Network error connecting to Paystack. Please try again.'}), 502
@@ -1676,23 +1768,32 @@ def api_paystack_status(reference):
 
     existing_tx = TransactionHistory.query.filter_by(receipt_number=reference).first()
     if existing_tx:
-        new_credits = current_user.credits if current_user.is_authenticated else int(existing_tx.amount)
+        tx_type = normalize_credit_type(existing_tx.credit_type)
+        new_credits = current_user.credits if current_user.is_authenticated else (int(existing_tx.amount) if tx_type == 'standard' else 0)
+        new_passport_credits = (current_user.passport_credits or 0) if current_user.is_authenticated else (int(existing_tx.amount) if tx_type == 'passport' else 0)
+        label = "Passport Layout" if tx_type == 'passport' else "MRZ/Barcode"
         return jsonify({
             'paid': True,
             'status': 'success',
-            'message': f'Payment confirmed! {int(existing_tx.amount)} credit(s) added.',
-            'new_credits': new_credits
+            'credit_type': tx_type,
+            'message': f'Payment confirmed! {int(existing_tx.amount)} {label} credit(s) added.',
+            'new_credits': new_credits,
+            'new_passport_credits': new_passport_credits
         })
 
     credited, msg = finalize_paystack_credit_grant(reference)
     if credited:
         tx_now = TransactionHistory.query.filter_by(receipt_number=reference).first()
-        new_credits = current_user.credits if current_user.is_authenticated else (int(tx_now.amount) if tx_now else 0)
+        tx_type = normalize_credit_type(tx_now.credit_type) if tx_now else 'standard'
+        new_credits = current_user.credits if current_user.is_authenticated else (int(tx_now.amount) if (tx_now and tx_type == 'standard') else 0)
+        new_passport_credits = (current_user.passport_credits or 0) if current_user.is_authenticated else (int(tx_now.amount) if (tx_now and tx_type == 'passport') else 0)
         return jsonify({
             'paid': True,
             'status': 'success',
+            'credit_type': tx_type,
             'message': msg,
-            'new_credits': new_credits
+            'new_credits': new_credits,
+            'new_passport_credits': new_passport_credits
         })
 
     return jsonify({
