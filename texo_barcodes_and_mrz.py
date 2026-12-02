@@ -128,7 +128,7 @@ PASSPORT_LAYOUTS = {
     'GBR': {
         'bg_file': 'uk_passport_bg.png',
         'photo': (0.149, 0.600, 0.220, 0.193),
-        'ghost_photo': (0.625, 0.268, 0.105, 0.125, 78),
+        'ghost_photo': (0.558, 0.236, 0.162, 0.145, 118),
         'signature_box': (0.608, 0.778, 0.220, 0.032),
         'text_color': (20, 22, 26),
         'text_stroke': 0.25,
@@ -158,23 +158,23 @@ PASSPORT_LAYOUTS = {
         'signature_box': (0.340, 0.422, 0.250, 0.042),
         'text_color': (22, 24, 30),
         'text_stroke': 0.25,
-        'font_size_ratio': 0.0132,
+        'font_size_ratio': 0.0130,
         'mrz_font_ratio': 0.0200,
         'mrz_right_bound': 0.865,
         'row_right_bound': 0.865,
         'fields': {
             # 'doc_type', 'issuing_country', 'nationality', and 'authority' are pre-printed on us_passport_bg.png
-            'doc_number':      (0.628, 0.572),
-            'surname':         (0.335, 0.605),
-            'given_names':     (0.335, 0.640),
-            'dob':             (0.335, 0.708),
-            'sex':             (0.335, 0.737),
-            'place_of_birth':  (0.485, 0.737),
-            'issue_date':      (0.335, 0.768),
-            'expiry':          (0.335, 0.799),
+            'doc_number':      (0.648, 0.570),
+            'surname':         (0.346, 0.606),
+            'given_names':     (0.346, 0.641),
+            'dob':             (0.346, 0.712),
+            'sex':             (0.346, 0.748),
+            'place_of_birth':  (0.514, 0.748),
+            'issue_date':      (0.346, 0.785),
+            'expiry':          (0.346, 0.821),
         },
-        'mrz_line1': (0.072, 0.880),
-        'mrz_line2': (0.072, 0.910),
+        'mrz_line1': (0.072, 0.870),
+        'mrz_line2': (0.072, 0.903),
     }
 }
 
