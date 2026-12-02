@@ -24,6 +24,11 @@ import qrcode
 from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageEnhance, ImageFilter
 
 try:
+    import mediapipe as mp
+except Exception:
+    mp = None
+
+try:
     from rembg import remove as rembg_remove, new_session as rembg_new_session
 except Exception:
     rembg_remove = None
@@ -36,7 +41,17 @@ except Exception:
     np = None
     cv2 = None
 
+_MP_SELFIE_SEGMENTER = None
 _REMBG_HUMAN_SESSION = None
+
+def get_mediapipe_segmenter():
+    global _MP_SELFIE_SEGMENTER
+    if _MP_SELFIE_SEGMENTER is None and mp is not None:
+        try:
+            _MP_SELFIE_SEGMENTER = mp.solutions.selfie_segmentation.SelfieSegmentation(model_selection=0)
+        except Exception:
+            _MP_SELFIE_SEGMENTER = False
+    return _MP_SELFIE_SEGMENTER if _MP_SELFIE_SEGMENTER else None
 
 def get_rembg_session():
     global _REMBG_HUMAN_SESSION
@@ -301,14 +316,33 @@ def refine_cutout_matte_and_tone(cutout_rgba):
     return Image.merge("RGBA", (r2, g2, b2, a_clean))
 
 def remove_photo_background(photo_img):
-    """Multi-stage portrait background removal (u2net_human_seg neural matting -> OpenCV GrabCut -> multi-zone chroma/edge flood-fill)."""
+    """Multi-stage portrait background removal (MediaPipe Selfie Segmentation -> rembg -> OpenCV GrabCut -> multi-zone chroma/edge flood-fill)."""
     rgba = crop_to_passport_portrait(photo_img.convert("RGBA"))
 
     # 1. Preserve existing transparency if already cut out
     if rgba.getchannel("A").getextrema()[0] < 240:
         return refine_cutout_matte_and_tone(rgba)
 
-    # 2. Primary neural human matting via rembg (u2net_human_seg)
+    # 2. Primary fast neural human matting via MediaPipe Selfie Segmentation (<35MB RAM, ~50ms)
+    mp_seg = get_mediapipe_segmenter()
+    if mp_seg is not None and np is not None:
+        try:
+            rgb_arr = np.array(rgba.convert("RGB"))
+            results = mp_seg.process(rgb_arr)
+            if results and results.segmentation_mask is not None:
+                seg_mask = np.clip(results.segmentation_mask, 0.0, 1.0)
+                # Sharpen soft probability transition around 0.45 threshold to prevent semi-transparent background bleed
+                alpha_arr = np.clip((seg_mask - 0.35) / (0.65 - 0.35), 0.0, 1.0)
+                alpha_u8 = (alpha_arr * 255.0).astype(np.uint8)
+                fg_ratio = float(np.count_nonzero(alpha_u8 > 128)) / float(alpha_u8.size)
+                if 0.12 <= fg_ratio <= 0.90:
+                    mask_img = Image.fromarray(alpha_u8, mode="L")
+                    r, g, b, _ = rgba.split()
+                    return refine_cutout_matte_and_tone(Image.merge("RGBA", (r, g, b, mask_img)))
+        except Exception:
+            pass
+
+    # 3. Secondary neural human matting via rembg (if installed in environment)
     if rembg_remove is not None:
         try:
             buf = io.BytesIO()
@@ -322,7 +356,7 @@ def remove_photo_background(photo_img):
         except Exception:
             pass
 
-    # 3. Secondary OpenCV GrabCut + skin/center foreground prior (if cv2 & numpy are available)
+    # 4. Tertiary OpenCV GrabCut + skin/center foreground prior (if cv2 & numpy are available)
     if cv2 is not None and np is not None:
         try:
             work_max = 320
@@ -378,7 +412,7 @@ def remove_photo_background(photo_img):
         except Exception:
             pass
 
-    # 4. Fallback multi-zone YCbCr flood-fill + skin-tone protection (handles two-tone walls/ceilings)
+    # 5. Fallback multi-zone YCbCr flood-fill + skin-tone protection (handles two-tone walls/ceilings)
     work_max = 220
     scale = min(1.0, work_max / max(rgba.width, rgba.height))
     sw = max(1, int(rgba.width * scale))
@@ -617,6 +651,8 @@ with app.app_context():
         db.session.commit()
 
     upgrade_saved_templates_once()
+    get_mediapipe_segmenter()
+    get_rembg_session()
 
 @login_manager.user_loader
 def load_user(user_id):
@@ -1271,6 +1307,8 @@ def render_passport_document(template_code, photo_file, field_values, line1, lin
     if photo_file and photo_file.filename:
         with Image.open(photo_file.stream) as raw_photo:
             user_photo = ImageOps.exif_transpose(raw_photo).convert("RGBA")
+        # Downscale large phone photos to <=800px so segmentation runs in ~50ms while preserving 2x portrait sharpness
+        user_photo.thumbnail((800, 800), Image.Resampling.LANCZOS)
         # Remove any photo background so underlying holograms and security patterns show through
         user_photo = remove_photo_background(user_photo)
 
