@@ -133,7 +133,7 @@ PASSPORT_LAYOUTS = {
     'GBR': {
         'bg_file': 'uk_passport_bg.png',
         'photo': (0.149, 0.600, 0.220, 0.193),
-        'ghost_photo': (0.648, 0.145, 0.145, 0.135, 118),
+        'ghost_photo': (0.643, 0.206, 0.163, 0.162, 118),
         'signature_box': (0.608, 0.778, 0.220, 0.032),
         'text_color': (20, 22, 26),
         'text_stroke': 0.25,
