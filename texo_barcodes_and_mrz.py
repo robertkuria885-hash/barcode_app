@@ -175,6 +175,7 @@ PASSPORT_LAYOUTS = {
             'place_of_birth':  (0.514, 0.748),
             'issue_date':      (0.346, 0.785),
             'expiry':          (0.346, 0.821),
+            'amendment':       (0.648, 0.821),
         },
         'mrz_line1': (0.072, 0.906),
         'mrz_line2': (0.072, 0.939),
@@ -1521,6 +1522,7 @@ def api_generate_mrz():
                 'issue_date': format_visual_passport_date(issue_date, template_choice),
                 'authority': authority,
                 'expiry': format_visual_passport_date(expiry, template_choice),
+                'amendment': 'SEE PAGE 27' if template_choice == 'USA' else '',
             }
             photo_file = request.files.get('photo')
             rendered_image_b64 = render_passport_document(
