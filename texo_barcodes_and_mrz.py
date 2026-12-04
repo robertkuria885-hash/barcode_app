@@ -500,7 +500,7 @@ def fit_portrait_no_crop(cutout_rgba, box_w, box_h):
     return canvas
 
 def draw_auto_signature(base_img, sig_box, full_name, ink_color=(24, 28, 38)):
-    """Draws a realistic handwritten-style signature inside the passport signature slot."""
+    """Draws a realistic handwritten-style signature with crossing strokes and flourishes."""
     if not sig_box or not full_name:
         return
     W, H = base_img.size
@@ -536,7 +536,7 @@ def draw_auto_signature(base_img, sig_box, full_name, ink_color=(24, 28, 38)):
 
     while font_size > 9 and hasattr(sig_font, 'getbbox'):
         tw = sdraw.textlength(sig_text, font=sig_font) if hasattr(sdraw, 'textlength') else sig_font.getbbox(sig_text)[2]
-        if tw <= box_w * 0.88:
+        if tw <= box_w * 0.78:
             break
         font_size -= 1
         if hasattr(sig_font, 'path'):
@@ -544,14 +544,30 @@ def draw_auto_signature(base_img, sig_box, full_name, ink_color=(24, 28, 38)):
         else:
             break
 
-    sdraw.text((int(box_w * 0.04), int(box_h * 0.12)), sig_text, fill=(*ink_color, 225), font=sig_font)
-    flourish_pts = [
-        (int(box_w * 0.03), int(box_h * 0.84)),
-        (int(box_w * 0.35), int(box_h * 0.72)),
-        (int(box_w * 0.72), int(box_h * 0.82)),
-        (int(box_w * 0.92), int(box_h * 0.68)),
-    ]
-    sdraw.line(flourish_pts, fill=(*ink_color, 185), width=max(1, int(box_h * 0.055)))
+    pen_w = max(1, int(box_h * 0.048))
+    ink = (*ink_color, 225)
+
+    # Opening entry loop & initial crossbar
+    sdraw.line([
+        (int(box_w * 0.02), int(box_h * 0.52)),
+        (int(box_w * 0.08), int(box_h * 0.14)),
+        (int(box_w * 0.14), int(box_h * 0.64)),
+        (int(box_w * 0.04), int(box_h * 0.42)),
+        (int(box_w * 0.24), int(box_h * 0.38)),
+    ], fill=ink, width=pen_w)
+
+    # Signature text
+    sdraw.text((int(box_w * 0.07), int(box_h * 0.14)), sig_text, fill=ink, font=sig_font)
+
+    # Diagonal crossing stroke + trailing loop + underline sweep
+    sdraw.line([
+        (int(box_w * 0.34), int(box_h * 0.14)),
+        (int(box_w * 0.58), int(box_h * 0.80)),
+        (int(box_w * 0.76), int(box_h * 0.26)),
+        (int(box_w * 0.88), int(box_h * 0.58)),
+        (int(box_w * 0.62), int(box_h * 0.82)),
+        (int(box_w * 0.06), int(box_h * 0.86)),
+    ], fill=(*ink_color, 195), width=pen_w)
 
     tilted = sig_layer.rotate(3.5, resample=Image.Resampling.BILINEAR, expand=False)
     base_img.paste(tilted, (int(W * sx), int(H * sy)), tilted)
@@ -1438,8 +1454,11 @@ def api_generate_mrz():
         sex = sanitize_input(form_data.get('sex', 'M')).strip().upper()[:1] or 'M'
         personal_no = sanitize_input(form_data.get('personal_no', '')).upper()
         place_of_birth = sanitize_input(form_data.get('place_of_birth', '')).upper()
-        authority = sanitize_input(form_data.get('authority', 'HMPO' if issuing_country == 'GBR' else 'United States Department of State'))
         template_choice = sanitize_input(form_data.get('template_choice', issuing_country)).upper()
+        if template_choice == 'GBR':
+            authority = 'HMPO'
+        else:
+            authority = sanitize_input(form_data.get('authority', 'United States Department of State'))
         client_render = form_data.get('client_render') == '1'
 
         def format_mrz_date(date_str):
