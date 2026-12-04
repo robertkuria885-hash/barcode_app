@@ -1196,9 +1196,6 @@ def api_generate_barcode():
             address = sanitize_input(form_data.get('ca_address', ''))
             city = sanitize_input(form_data.get('ca_city', ''))
             
-            province.get('ca_address', ''))
-            city = sanitize_input(form_data.get('ca_city', ''))
-            
             province_name = sanitize_input(form_data.get('ca_province', 'Ontario'))
             iin = CANADA_PROVINCE_IINS.get(province_name, '636012')
             state_code = sanitize_input(form_data.get('ca_state_code', 'ON')).upper()
