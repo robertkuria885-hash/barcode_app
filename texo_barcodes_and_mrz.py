@@ -157,7 +157,7 @@ PASSPORT_LAYOUTS = {
     },
     'USA': {
         'bg_file': 'us_passport_bg.png',
-        'photo': (0.056, 0.594, 0.258, 0.228),
+        'photo': (0.068, 0.610, 0.240, 0.228),
         'ghost_photo': None,
         'signature_box': (0.335, 0.406, 0.320, 0.030),
         'text_color': (22, 24, 30),
@@ -478,19 +478,28 @@ def remove_photo_background(photo_img):
     return refine_cutout_matte_and_tone(Image.merge("RGBA", (r, g, b, mask_full)))
 
 def fit_portrait_no_crop(cutout_rgba, box_w, box_h):
-    """Cover-fits any uploaded portrait edge-to-edge inside (box_w, box_h) matching standard passport framing."""
+    """Fits any uploaded portrait flush to left/right shoulders, bottom border, and inside top edge."""
     alpha = cutout_rgba.getchannel("A")
     tight_alpha = alpha.point(lambda a: 255 if a > 35 else 0)
     bbox = tight_alpha.getbbox()
     subject = cutout_rgba.crop(bbox) if bbox else cutout_rgba
 
-    top_pad = max(2, int(box_h * 0.04))
+    top_pad = max(1, int(round(box_h * 0.015)))
     avail_h = max(1, box_h - top_pad)
     avail_w = max(1, box_w)
 
-    scale = max(avail_w / max(1, subject.width), avail_h / max(1, subject.height))
-    new_w = max(1, int(round(subject.width * scale)))
-    new_h = max(1, int(round(subject.height * scale)))
+    scale_x = avail_w / max(1, subject.width)
+    scale_y = avail_h / max(1, subject.height)
+    ratio = scale_x / max(1e-6, scale_y)
+
+    if 0.86 <= ratio <= 1.16:
+        new_w = avail_w
+        new_h = avail_h
+    else:
+        scale = max(scale_x, scale_y)
+        new_w = max(1, int(round(subject.width * scale)))
+        new_h = max(1, int(round(subject.height * scale)))
+
     resized_subject = subject.resize((new_w, new_h), Image.Resampling.BILINEAR)
 
     canvas = Image.new("RGBA", (box_w, box_h), (0, 0, 0, 0))
@@ -1185,6 +1194,9 @@ def api_generate_barcode():
             hair = raw_ca_hair if raw_ca_hair and raw_ca_hair != 'NONE' else ''
             
             address = sanitize_input(form_data.get('ca_address', ''))
+            city = sanitize_input(form_data.get('ca_city', ''))
+            
+            province.get('ca_address', ''))
             city = sanitize_input(form_data.get('ca_city', ''))
             
             province_name = sanitize_input(form_data.get('ca_province', 'Ontario'))
