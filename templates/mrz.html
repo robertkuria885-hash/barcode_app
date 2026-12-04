@@ -540,6 +540,7 @@
   const idFormatSelect = document.getElementById('id-format');
   const templateChoiceSelect = document.getElementById('template-choice');
   const issuingCountrySelect = document.getElementById('issuing-country');
+  const authorityInput = document.getElementById('authority');
   const photoInput = document.getElementById('photo-upload');
   const extraFields = document.querySelectorAll('.template-extra-field');
 
@@ -602,8 +603,23 @@
     extraFields.forEach(el => {
       el.style.display = showExtra ? 'block' : 'none';
     });
-    if (val === 'GBR' || val === 'USA') {
-      issuingCountrySelect.value = val;
+    if (val === 'GBR') {
+      issuingCountrySelect.value = 'GBR';
+      if (authorityInput) {
+        authorityInput.value = 'HMPO';
+        authorityInput.readOnly = true;
+        authorityInput.classList.add('text-secondary');
+      }
+    } else if (val === 'USA') {
+      issuingCountrySelect.value = 'USA';
+      if (authorityInput) {
+        if (authorityInput.value === 'HMPO') authorityInput.value = '';
+        authorityInput.readOnly = false;
+        authorityInput.classList.remove('text-secondary');
+      }
+    } else if (authorityInput) {
+      authorityInput.readOnly = false;
+      authorityInput.classList.remove('text-secondary');
     }
   }
 
@@ -814,6 +830,79 @@
     return `${day} ${titleMonth} ${parts[0]}`;
   }
 
+  function drawRealisticSignature(ctx, W, H, sigBox, givenNames, surname) {
+    const [sx, sy, sw, sh] = sigBox;
+    const rawGiven = (givenNames || '').trim();
+    const rawSurname = (surname || '').trim();
+    if (!rawGiven && !rawSurname) return;
+
+    const toTitle = (s) => s.charAt(0).toUpperCase() + s.slice(1).toLowerCase();
+    const givenParts = rawGiven.split(/\s+/).filter(Boolean);
+    const firstInitial = givenParts.length ? givenParts[0][0].toUpperCase() : '';
+    const surnameTitle = rawSurname ? toTitle(rawSurname) : (givenParts[0] ? toTitle(givenParts[0]) : '');
+    const sigText = (firstInitial && rawSurname) ? `${firstInitial}. ${surnameTitle}` : surnameTitle;
+
+    const boxX = W * sx;
+    const boxY = H * sy;
+    const boxW = W * sw;
+    const boxH = H * sh;
+
+    ctx.save();
+    ctx.translate(boxX + 4, boxY + boxH * 0.56);
+    ctx.rotate(-0.045);
+
+    const ink = 'rgba(20, 26, 40, 0.88)';
+    ctx.strokeStyle = ink;
+    ctx.fillStyle = ink;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    let fontSize = Math.max(15, Math.round(boxH * 0.78));
+    ctx.font = `italic 600 ${fontSize}px "Brush Script MT", "Segoe Script", "Apple Chancery", Georgia, serif`;
+    while (fontSize > 11 && ctx.measureText(sigText).width > boxW * 0.74) {
+      fontSize--;
+      ctx.font = `italic 600 ${fontSize}px "Brush Script MT", "Segoe Script", "Apple Chancery", Georgia, serif`;
+    }
+    const textW = ctx.measureText(sigText).width;
+    const penW = Math.max(1.2, boxH * 0.042);
+
+    // 1. Opening pen entry loop & initial crossbar flourish
+    ctx.lineWidth = penW;
+    ctx.beginPath();
+    ctx.moveTo(-2, -fontSize * 0.12);
+    ctx.bezierCurveTo(fontSize * 0.25, -fontSize * 0.78, fontSize * 0.75, -fontSize * 0.65, fontSize * 0.42, fontSize * 0.08);
+    ctx.bezierCurveTo(fontSize * 0.18, fontSize * 0.35, -fontSize * 0.05, -fontSize * 0.28, fontSize * 0.85, -fontSize * 0.24);
+    ctx.stroke();
+
+    // 2. Flowing calligraphic name
+    ctx.fillText(sigText, fontSize * 0.18, fontSize * 0.14);
+
+    // 3. Diagonal crossing stroke & trailing calligraphic loops through the name
+    const endX = Math.min(boxW * 0.92, fontSize * 0.25 + textW + fontSize * 0.45);
+    ctx.lineWidth = penW * 0.95;
+    ctx.beginPath();
+    ctx.moveTo(fontSize * 0.25 + textW * 0.32, -fontSize * 0.58);
+    ctx.bezierCurveTo(
+      fontSize * 0.25 + textW * 0.52, -fontSize * 0.05,
+      fontSize * 0.25 + textW * 0.68, fontSize * 0.42,
+      fontSize * 0.25 + textW * 0.86, -fontSize * 0.22
+    );
+    ctx.bezierCurveTo(
+      endX * 0.96, -fontSize * 0.46,
+      endX * 1.04, fontSize * 0.18,
+      endX * 0.82, fontSize * 0.24
+    );
+    // Underscore sweep crossing back beneath the signature
+    ctx.bezierCurveTo(
+      endX * 0.52, fontSize * 0.34,
+      fontSize * 0.24, fontSize * 0.18,
+      fontSize * 0.08, fontSize * 0.32
+    );
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
   async function renderPassportClient(templateCode, values, line1, line2, photoFile) {
     const layout = LAYOUTS[templateCode];
     if (!layout) return null;
@@ -856,7 +945,7 @@
     const baseSize = Math.max(12, Math.round(H * layout.fontRatio));
 
     for (const [key, [fx, fy]] of Object.entries(layout.fields)) {
-      const val = (values[key] || '').trim();
+      const val = (templateCode === 'GBR' && key === 'authority') ? 'HMPO' : (values[key] || '').trim();
       if (!val) continue;
       const startX = W * fx;
       const startY = H * fy;
@@ -877,16 +966,7 @@
     }
 
     if (layout.sig && (values.given_names || values.surname)) {
-      const [sx, sy, sw, sh] = layout.sig;
-      const parts = `${values.given_names} ${values.surname}`.trim().split(/\s+/);
-      const sigText = parts.length >= 2 ? `${parts[0][0]}. ${parts[parts.length - 1]}` : parts[0];
-      ctx.save();
-      ctx.translate(W * sx + 6, H * sy + (H * sh) * 0.15);
-      ctx.rotate(-0.04);
-      ctx.font = `italic ${Math.max(13, Math.round(H * sh * 0.65))}px Georgia, serif`;
-      ctx.fillStyle = 'rgba(22, 26, 36, 0.85)';
-      ctx.fillText(sigText, 0, 0);
-      ctx.restore();
+      drawRealisticSignature(ctx, W, H, layout.sig, values.given_names, values.surname);
     }
 
     const mrzMaxW = W * (layout.mrzRight - layout.mrz1[0]);
@@ -925,6 +1005,9 @@
       }
       apiPayload.set('given_names', fullGiven);
       apiPayload.set('client_render', '1');
+      if (templateChoiceSelect.value.toUpperCase() === 'GBR') {
+        apiPayload.set('authority', 'HMPO');
+      }
 
       const res = await fetch('/api/generate-mrz', {
         method: 'POST',
@@ -961,7 +1044,7 @@
             sex: (rawForm.get('sex') || 'M').toUpperCase(),
             place_of_birth: (rawForm.get('place_of_birth') || '').toUpperCase(),
             issue_date: formatVisualDate(rawForm.get('issue_date'), tpl),
-            authority: rawForm.get('authority') || (tpl === 'GBR' ? 'HMPO' : 'United States Department of State'),
+            authority: tpl === 'GBR' ? 'HMPO' : (rawForm.get('authority') || 'United States Department of State'),
             expiry: formatVisualDate(rawForm.get('expiry'), tpl),
           };
           const photoFile = photoInput.files && photoInput.files[0] ? photoInput.files[0] : null;
