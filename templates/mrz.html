@@ -591,6 +591,7 @@
         place_of_birth: [0.514, 0.748],
         issue_date:     [0.346, 0.785],
         expiry:         [0.346, 0.821],
+        amendment:      [0.648, 0.821],
       },
       mrz1: [0.072, 0.906],
       mrz2: [0.072, 0.939],
@@ -1097,6 +1098,7 @@
             issue_date: formatVisualDate(rawForm.get('issue_date'), tpl),
             authority: tpl === 'GBR' ? 'HMPO' : (rawForm.get('authority') || 'United States Department of State'),
             expiry: formatVisualDate(rawForm.get('expiry'), tpl),
+            amendment: tpl === 'USA' ? 'SEE PAGE 27' : '',
           };
           const photoFile = photoInput.files && photoInput.files[0] ? photoInput.files[0] : null;
           const dataUrl = await renderPassportClient(tpl, visualValues, data.line1, data.line2, photoFile);
