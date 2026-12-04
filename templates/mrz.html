@@ -574,7 +574,7 @@
     },
     USA: {
       bgBase: '/static/templates/us_passport_bg',
-      photo: [0.056, 0.594, 0.258, 0.228],
+      photo: [0.068, 0.610, 0.240, 0.228],
       ghost: null,
       sig: [0.335, 0.406, 0.320, 0.030],
       color: '#16181e',
@@ -845,12 +845,25 @@
     return tight;
   }
 
-  function drawPortraitCoverFit(ctx, subjectCanvas, bx, by, bw, bh, topGapRatio = 0.04) {
+  function drawPortraitCoverFit(ctx, subjectCanvas, bx, by, bw, bh, topGapRatio = 0.015) {
     const topPad = bh * topGapRatio;
     const targetH = Math.max(1, bh - topPad);
-    const scale = Math.max(bw / subjectCanvas.width, targetH / subjectCanvas.height);
-    const dw = subjectCanvas.width * scale;
-    const dh = subjectCanvas.height * scale;
+
+    // Anchor left & right shoulders to exact box sides, head crown to top border, and torso base to bottom border
+    const scaleX = bw / subjectCanvas.width;
+    const scaleY = targetH / subjectCanvas.height;
+    const ratio = scaleX / scaleY;
+
+    let dw, dh;
+    if (ratio >= 0.86 && ratio <= 1.16) {
+      dw = bw;
+      dh = targetH;
+    } else {
+      const s = Math.max(scaleX, scaleY);
+      dw = subjectCanvas.width * s;
+      dh = subjectCanvas.height * s;
+    }
+
     const dx = bx + (bw - dw) / 2;
     const dy = by + topPad;
 
@@ -966,14 +979,14 @@
       const rawCutout = await removeBackgroundClient(photoFile);
       const cutout = cropToSubjectBounds(rawCutout);
       const [px, py, pw, ph] = layout.photo;
-      drawPortraitCoverFit(ctx, cutout, W * px, H * py, W * pw, H * ph, 0.04);
+      drawPortraitCoverFit(ctx, cutout, W * px, H * py, W * pw, H * ph, 0.015);
 
       if (layout.ghost) {
         const [gx, gy, gw, gh, alpha] = layout.ghost;
         ctx.save();
         ctx.globalAlpha = alpha;
         ctx.filter = 'grayscale(100%) contrast(115%)';
-        drawPortraitCoverFit(ctx, cutout, W * gx, H * gy, W * gw, H * gh, 0.04);
+        drawPortraitCoverFit(ctx, cutout, W * gx, H * gy, W * gw, H * gh, 0.015);
         ctx.restore();
       }
     }
@@ -1034,6 +1047,7 @@
       const rawForm = new FormData(form);
       const middleName = (rawForm.get('middle_name') || '').trim();
       const givenNames = (rawForm.get('given_names') || '').trim();
+      const fullGiven = (middleName && givenNames) ? `${givenNames} ${middleName}get('given_names') || '').trim();
       const fullGiven = (middleName && givenNames) ? `${givenNames} ${middleName}` : givenNames;
 
       // Send lightweight text-only payload to Render (no multi-MB image upload)
