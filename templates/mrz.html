@@ -574,7 +574,7 @@
     },
     USA: {
       bgBase: '/static/templates/us_passport_bg',
-      photo: [0.072, 0.614, 0.236, 0.212],
+      photo: [0.056, 0.594, 0.258, 0.228],
       ghost: null,
       sig: [0.335, 0.406, 0.320, 0.030],
       color: '#16181e',
@@ -817,6 +817,51 @@
     return c;
   }
 
+  function cropToSubjectBounds(cutoutCanvas) {
+    const w = cutoutCanvas.width;
+    const h = cutoutCanvas.height;
+    const ctx = cutoutCanvas.getContext('2d', { willReadFrequently: true });
+    const d = ctx.getImageData(0, 0, w, h).data;
+
+    let minX = w, minY = h, maxX = -1, maxY = -1;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (d[(y * w + x) * 4 + 3] > 35) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+    if (maxX <= minX || maxY <= minY) return cutoutCanvas;
+
+    const cw = maxX - minX + 1;
+    const ch = maxY - minY + 1;
+    const tight = document.createElement('canvas');
+    tight.width = cw;
+    tight.height = ch;
+    tight.getContext('2d').drawImage(cutoutCanvas, minX, minY, cw, ch, 0, 0, cw, ch);
+    return tight;
+  }
+
+  function drawPortraitCoverFit(ctx, subjectCanvas, bx, by, bw, bh, topGapRatio = 0.04) {
+    const topPad = bh * topGapRatio;
+    const targetH = Math.max(1, bh - topPad);
+    const scale = Math.max(bw / subjectCanvas.width, targetH / subjectCanvas.height);
+    const dw = subjectCanvas.width * scale;
+    const dh = subjectCanvas.height * scale;
+    const dx = bx + (bw - dw) / 2;
+    const dy = by + topPad;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(bx, by, bw, bh);
+    ctx.clip();
+    ctx.drawImage(subjectCanvas, dx, dy, dw, dh);
+    ctx.restore();
+  }
+
   function formatVisualDate(dateStr, style) {
     if (!dateStr) return '';
     const parts = dateStr.split('-');
@@ -918,24 +963,17 @@
     ctx.drawImage(bgImg, 0, 0, W, H);
 
     if (photoFile) {
-      const cutout = await removeBackgroundClient(photoFile);
+      const rawCutout = await removeBackgroundClient(photoFile);
+      const cutout = cropToSubjectBounds(rawCutout);
       const [px, py, pw, ph] = layout.photo;
-      const boxW = W * pw, boxH = H * ph;
-      const scale = Math.min((boxW * 0.96) / cutout.width, (boxH * 0.96) / cutout.height);
-      const dw = cutout.width * scale, dh = cutout.height * scale;
-      const dx = W * px + (boxW - dw) / 2;
-      const dy = H * py + (boxH - dh);
-      ctx.drawImage(cutout, dx, dy, dw, dh);
+      drawPortraitCoverFit(ctx, cutout, W * px, H * py, W * pw, H * ph, 0.04);
 
       if (layout.ghost) {
         const [gx, gy, gw, gh, alpha] = layout.ghost;
-        const gBoxW = W * gw, gBoxH = H * gh;
-        const gScale = Math.min((gBoxW * 0.96) / cutout.width, (gBoxH * 0.96) / cutout.height);
-        const gdw = cutout.width * gScale, gdh = cutout.height * gScale;
         ctx.save();
         ctx.globalAlpha = alpha;
         ctx.filter = 'grayscale(100%) contrast(115%)';
-        ctx.drawImage(cutout, W * gx + (gBoxW - gdw) / 2, H * gy + (gBoxH - gdh), gdw, gdh);
+        drawPortraitCoverFit(ctx, cutout, W * gx, H * gy, W * gw, H * gh, 0.04);
         ctx.restore();
       }
     }
