@@ -614,11 +614,14 @@
     } else if (val === 'USA') {
       issuingCountrySelect.value = 'USA';
       if (authorityInput) {
-        if (authorityInput.value === 'HMPO') authorityInput.value = '';
-        authorityInput.readOnly = false;
-        authorityInput.classList.remove('text-secondary');
+        authorityInput.value = 'United States Department of State';
+        authorityInput.readOnly = true;
+        authorityInput.classList.add('text-secondary');
       }
     } else if (authorityInput) {
+      if (authorityInput.value === 'HMPO' || authorityInput.value === 'United States Department of State') {
+        authorityInput.value = '';
+      }
       authorityInput.readOnly = false;
       authorityInput.classList.remove('text-secondary');
     }
@@ -1059,6 +1062,7 @@
     const baseSize = Math.max(12, Math.round(H * layout.fontRatio));
 
     for (const [key, [fx, fy]] of Object.entries(layout.fields)) {
+      if (templateCode === 'USA' && key === 'authority') continue;
       const val = (templateCode === 'GBR' && key === 'authority') ? 'HMPO' : (values[key] || '').trim();
       if (!val) continue;
       const startX = W * fx;
@@ -1121,6 +1125,8 @@
       apiPayload.set('client_render', '1');
       if (templateChoiceSelect.value.toUpperCase() === 'GBR') {
         apiPayload.set('authority', 'HMPO');
+      } else if (templateChoiceSelect.value.toUpperCase() === 'USA') {
+        apiPayload.set('authority', 'United States Department of State');
       }
 
       const res = await fetch('/api/generate-mrz', {
@@ -1158,7 +1164,7 @@
             sex: (rawForm.get('sex') || 'M').toUpperCase(),
             place_of_birth: (rawForm.get('place_of_birth') || '').toUpperCase(),
             issue_date: formatVisualDate(rawForm.get('issue_date'), tpl),
-            authority: tpl === 'GBR' ? 'HMPO' : (rawForm.get('authority') || 'United States Department of State'),
+            authority: tpl === 'GBR' ? 'HMPO' : 'United States Department of State',
             expiry: formatVisualDate(rawForm.get('expiry'), tpl),
             amendment: tpl === 'USA' ? 'SEE PAGE 27' : '',
           };
