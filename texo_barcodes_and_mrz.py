@@ -157,7 +157,7 @@ PASSPORT_LAYOUTS = {
     },
     'USA': {
         'bg_file': 'us_passport_bg.png',
-        'photo': (0.072, 0.614, 0.236, 0.212),
+        'photo': (0.056, 0.594, 0.258, 0.228),
         'ghost_photo': None,
         'signature_box': (0.335, 0.406, 0.320, 0.030),
         'text_color': (22, 24, 30),
@@ -478,24 +478,24 @@ def remove_photo_background(photo_img):
     return refine_cutout_matte_and_tone(Image.merge("RGBA", (r, g, b, mask_full)))
 
 def fit_portrait_no_crop(cutout_rgba, box_w, box_h):
-    """Fits any uploaded portrait inside (box_w, box_h) without clipping head or shoulders."""
+    """Cover-fits any uploaded portrait edge-to-edge inside (box_w, box_h) matching standard passport framing."""
     alpha = cutout_rgba.getchannel("A")
-    tight_alpha = alpha.point(lambda a: 255 if a > 30 else 0)
+    tight_alpha = alpha.point(lambda a: 255 if a > 35 else 0)
     bbox = tight_alpha.getbbox()
     subject = cutout_rgba.crop(bbox) if bbox else cutout_rgba
 
     top_pad = max(2, int(box_h * 0.04))
     avail_h = max(1, box_h - top_pad)
-    avail_w = max(1, int(box_w * 0.96))
+    avail_w = max(1, box_w)
 
-    scale = min(avail_w / max(1, subject.width), avail_h / max(1, subject.height))
-    new_w = max(1, int(subject.width * scale))
-    new_h = max(1, int(subject.height * scale))
+    scale = max(avail_w / max(1, subject.width), avail_h / max(1, subject.height))
+    new_w = max(1, int(round(subject.width * scale)))
+    new_h = max(1, int(round(subject.height * scale)))
     resized_subject = subject.resize((new_w, new_h), Image.Resampling.BILINEAR)
 
     canvas = Image.new("RGBA", (box_w, box_h), (0, 0, 0, 0))
     paste_x = (box_w - new_w) // 2
-    paste_y = max(top_pad, box_h - new_h)
+    paste_y = top_pad
     canvas.paste(resized_subject, (paste_x, paste_y), resized_subject)
     return canvas
 
