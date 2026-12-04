@@ -175,7 +175,7 @@ PASSPORT_LAYOUTS = {
             'place_of_birth':  (0.514, 0.748),
             'issue_date':      (0.346, 0.785),
             'expiry':          (0.346, 0.821),
-            'amendment':       (0.648, 0.821),
+            'amendment':       (0.346, 0.858),
         },
         'mrz_line1': (0.072, 0.906),
         'mrz_line2': (0.072, 0.939),
