@@ -159,7 +159,7 @@ PASSPORT_LAYOUTS = {
         'bg_file': 'us_passport_bg.png',
         'photo': (0.072, 0.614, 0.236, 0.212),
         'ghost_photo': None,
-        'signature_box': (0.340, 0.422, 0.250, 0.042),
+        'signature_box': (0.335, 0.406, 0.320, 0.030),
         'text_color': (22, 24, 30),
         'text_stroke': 0.25,
         'font_size_ratio': 0.0130,
