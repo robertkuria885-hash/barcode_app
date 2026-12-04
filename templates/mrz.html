@@ -1047,7 +1047,6 @@
       const rawForm = new FormData(form);
       const middleName = (rawForm.get('middle_name') || '').trim();
       const givenNames = (rawForm.get('given_names') || '').trim();
-      const fullGiven = (middleName && givenNames) ? `${givenNames} ${middleName}get('given_names') || '').trim();
       const fullGiven = (middleName && givenNames) ? `${givenNames} ${middleName}` : givenNames;
 
       // Send lightweight text-only payload to Render (no multi-MB image upload)
